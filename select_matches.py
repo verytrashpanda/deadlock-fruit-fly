@@ -14,8 +14,8 @@ API = "https://api.deadlock-api.com/v1"
 LAKE = "ducklake:https://data.deadlock-api.com/v1/catalog.ducklake"
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--since", default="2026-10-20")  # post 29 Sep patch; replays 404 after ~30 days
-ap.add_argument("--until", default="2026-11-15")
+ap.add_argument("--since", default="2026-11-05")  # post 29 Sep patch; replays 404 after ~30 days; keep since within 30d of today
+ap.add_argument("--until", default="2026-12-02")
 ap.add_argument("--candidates", type=int, default=4000)
 ap.add_argument("--target", type=int, default=500)
 ap.add_argument("--min-avg-badge", type=float, default=60.0)  # tier*10+sub; 60 = Ritualist I

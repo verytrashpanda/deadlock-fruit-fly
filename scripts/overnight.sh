@@ -3,7 +3,7 @@
 # Usage: tmux new -d -s pilot 'scripts/overnight.sh'
 set -euo pipefail
 cd "$(dirname "$0")/.."
-. .venv/bin/activate
+if [ -f .venv/bin/activate ]; then . .venv/bin/activate; fi
 mkdir -p data /tmp/duckdb_spill
 exec > >(tee -a data/overnight.log) 2>&1
 echo "== start $(date)"
