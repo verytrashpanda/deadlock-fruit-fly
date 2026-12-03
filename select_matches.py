@@ -25,12 +25,12 @@ ap.add_argument("--out", default="data/selected.parquet")
 args = ap.parse_args()
 
 c = duckdb.connect()
-c.sql("SET memory_limit='4GB'; SET temp_directory='/tmp/duckdb_spill';")
+c.sql("SET memory_limit='12GB'; SET threads=4; SET temp_directory='/tmp/duckdb_spill';")
 c.sql("INSTALL ducklake; LOAD ducklake; INSTALL httpfs; LOAD httpfs;")
 c.sql(f"ATTACH '{LAKE}' AS dl (READ_ONLY); USE dl;")
 
 # Hash-sampled (deterministic) full 12-player ranked matches. A single wide-window query hangs on the lake
-# (>~12h returns nothing), so scan in 6h chunks and fetch matches and player ids together.
+# (>~12h returns nothing), so scan in 3h chunks and fetch matches and player ids together.
 t0 = time.time()
 utc = dt.timezone.utc
 since = dt.datetime.fromisoformat(args.since).replace(tzinfo=utc)
@@ -38,7 +38,7 @@ until = dt.datetime.fromisoformat(args.until).replace(tzinfo=utc)
 m_parts, p_parts = [], []
 lo = since
 while lo < until:
-    hi = min(lo + dt.timedelta(hours=6), until)
+    hi = min(lo + dt.timedelta(hours=3), until)
     w = f"start_time >= '{lo.isoformat()}' and start_time < '{hi.isoformat()}' and hash(match_id) % 200 = 0"
     m_parts.append(
         c.sql(
