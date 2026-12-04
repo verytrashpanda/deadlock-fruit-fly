@@ -116,19 +116,18 @@ def derive(m: dict, centers: np.ndarray, eng) -> tuple[np.ndarray, list[str]]:
 
     # Fights already under way at each tick (known to anyone watching), never fights that have not started.
     t = m["tick"]
-    starts, ends = eng["start_tick"].to_numpy(), eng["end_tick"].to_numpy()
-    ez = (
-        (
-            (eng["x"].to_numpy()[:, None] - centers[None, :, 0]) ** 2
-            + (eng["y"].to_numpy()[:, None] - centers[None, :, 1]) ** 2
-        ).argmin(1)
-        if len(eng)
-        else np.zeros(0, dtype=int)
-    )
-    act = (starts[None, :] <= t[:, None]) & (t[:, None] <= ends[None, :])
+    starts = eng["start_tick"].to_numpy()
+    act, ax_, ay_ = fl.current_positions(eng, t)
     f["n_active"] = act.sum(1).astype(np.float32)
+    if act.shape[1]:
+        zone = (
+            (np.nan_to_num(ax_)[:, :, None] - centers[None, None, :, 0]) ** 2
+            + (np.nan_to_num(ay_)[:, :, None] - centers[None, None, :, 1]) ** 2
+        ).argmin(2)
+    else:
+        zone = np.zeros(act.shape, dtype=int)
     for z in range(len(centers)):
-        f[f"active_zone{z}"] = act[:, ez == z].sum(1).astype(np.float32)
+        f[f"active_zone{z}"] = (act & (zone == z)).sum(1).astype(np.float32)
     last = np.searchsorted(starts, t, side="right") - 1
     f["since_last_onset_s"] = np.where(last >= 0, (t - starts[np.maximum(last, 0)]) / fl.TICK_RATE, 9999.0).astype(
         np.float32

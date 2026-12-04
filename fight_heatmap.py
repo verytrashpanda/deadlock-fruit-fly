@@ -34,6 +34,7 @@ ap.add_argument("--horizon", type=float, default=15.0)
 ap.add_argument("--quiet", type=float, default=10.0)
 ap.add_argument("--radius", type=float, default=3000.0)
 ap.add_argument("--holdout", type=int, default=100)
+ap.add_argument("--max-train", type=int, default=0, help="use only this many training matches")
 ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--render", default="", help="output .png: three held-out fights over the minimap")
 ap.add_argument("--video", default="", help="output .mp4: one whole held-out match")
@@ -52,6 +53,8 @@ for d in sorted(glob.glob(os.path.join(args.matches, "*"))):
 mids = np.array(sorted(data))
 np.random.default_rng(args.seed).shuffle(mids)
 test_ids, train_ids = mids[: args.holdout].tolist(), mids[args.holdout :].tolist()
+if args.max_train:
+    train_ids = train_ids[: args.max_train]
 print(f"{len(mids)} matches ({len(train_ids)} train / {len(test_ids)} held out)")
 
 pts = np.concatenate([data[i][1][["x", "y"]].to_numpy() for i in train_ids])
@@ -160,10 +163,15 @@ def zone_gaussians(shape, sigma=1800.0):
     ).astype(np.float32)
 
 
-def active_at(eng, tick):
-    s, e = eng["start_tick"].to_numpy(), eng["end_tick"].to_numpy()
-    sel = (s <= tick) & (tick <= e)
-    return eng.filter(pl.Series(sel))
+_pos = {}
+
+
+def active_positions(mid, ti):
+    """(k, 2) world positions of the engagements under way at snapshot index ti."""
+    if mid not in _pos:
+        _pos[mid] = fl.current_positions(data[mid][1], data[mid][0]["tick"])
+    act, x, y = _pos[mid]
+    return np.column_stack([x[ti][act[ti]], y[ti][act[ti]]])
 
 
 if args.render or args.video:
@@ -204,10 +212,10 @@ if args.render:
         for mask, fc, ec in ((m["team"][ti], "white", "black"), (~m["team"][ti], "black", "white")):
             a = m["alive"][ti] & mask
             ax.scatter(*to_px(m["x"][ti][a], m["y"][ti][a]), s=85, c=fc, edgecolors=ec, linewidths=2, zorder=3)
-        act = active_at(eng, m["tick"][ti])
+        act = active_positions(mid, ti)
         if len(act):
             ax.scatter(
-                *to_px(act["cx"].to_numpy(), act["cy"].to_numpy()),
+                *to_px(act[:, 0], act[:, 1]),
                 s=1500,
                 facecolors="none",
                 edgecolors="#ff3b3b",
@@ -290,10 +298,8 @@ if args.video:
         b_ = m["alive"][i] & ~m["team"][i]
         sc_a.set_offsets(np.column_stack(to_px(m["x"][i][a_], m["y"][i][a_])))
         sc_b.set_offsets(np.column_stack(to_px(m["x"][i][b_], m["y"][i][b_])))
-        act = active_at(eng, ticks[i])
-        ring.set_offsets(
-            np.column_stack(to_px(act["cx"].to_numpy(), act["cy"].to_numpy())) if len(act) else np.empty((0, 2))
-        )
+        act = active_positions(mid, i)
+        ring.set_offsets(np.column_stack(to_px(act[:, 0], act[:, 1])) if len(act) else np.empty((0, 2)))
         live.set_text(f"{len(act)} fight{'s' if len(act) != 1 else ''} under way" if len(act) else "")
         status.set_text(f"new fight within 15 s: {p_any[i] * 100:.0f}%")
         cursor.set_xdata([t_s[i] / 60] * 2)

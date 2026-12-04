@@ -19,7 +19,8 @@ TICK_RATE = 64
 
 
 def merge_engagements(fights: pl.DataFrame, quiet_s: float = 10.0, radius: float = 3000.0) -> pl.DataFrame:
-    """One row per engagement: start/end tick, location of its first fight, kills, damage, participants.
+    """One row per engagement: start/end tick, location of its first fight, kills, damage, participants, and the track
+    of its fights (start tick and centre of each) so its position at any tick can be looked up.
 
     A fight joins an open engagement if it starts within `quiet_s` of that engagement's end and its centre is within
     `radius` of the engagement's latest centre; otherwise it starts a new engagement.
@@ -44,6 +45,7 @@ def merge_engagements(fights: pl.DataFrame, quiet_s: float = 10.0, radius: float
             e["hero_damage"] += r["hero_damage"]
             e["num_participants"] = max(e["num_participants"], r["num_participants"])
             e["cx"], e["cy"] = r["center_x"], r["center_y"]
+            e["track"].append((r["start_tick"], r["center_x"], r["center_y"]))
         else:
             open_.append(
                 {
@@ -56,6 +58,7 @@ def merge_engagements(fights: pl.DataFrame, quiet_s: float = 10.0, radius: float
                     "y": r["center_y"],
                     "cx": r["center_x"],
                     "cy": r["center_y"],
+                    "track": [(r["start_tick"], r["center_x"], r["center_y"])],
                 }
             )
     rows = sorted(done + open_, key=lambda e: e["start_tick"])
@@ -67,10 +70,14 @@ def merge_engagements(fights: pl.DataFrame, quiet_s: float = 10.0, radius: float
         "num_participants": pl.Int64,
         "x": pl.Float64,
         "y": pl.Float64,
-        "cx": pl.Float64,
-        "cy": pl.Float64,
     }
-    return pl.DataFrame(rows, schema=schema)
+    out = pl.DataFrame([{k: v for k, v in e.items() if k not in ("cx", "cy", "track")} for e in rows], schema=schema)
+    # Where the engagement is over time: the fights that make it up, in start order.
+    return out.with_columns(
+        pl.Series("track_start", [[t[0] for t in e["track"]] for e in rows], dtype=pl.List(pl.Int64)),
+        pl.Series("track_x", [[t[1] for t in e["track"]] for e in rows], dtype=pl.List(pl.Float64)),
+        pl.Series("track_y", [[t[2] for t in e["track"]] for e in rows], dtype=pl.List(pl.Float64)),
+    )
 
 
 def load_engagements(match_dir: str, quiet_s: float = 10.0, radius: float = 3000.0, min_participants: int = 4):
@@ -78,6 +85,25 @@ def load_engagements(match_dir: str, quiet_s: float = 10.0, radius: float = 3000
         pl.col("num_participants") >= min_participants
     )
     return merge_engagements(fights, quiet_s, radius)
+
+
+def current_positions(eng: pl.DataFrame, ticks: np.ndarray):
+    """Per tick and engagement: is it under way, and where is it now (centre of its latest fight to have started).
+
+    Returns (active (n, E) bool, x (n, E), y (n, E)); x and y are NaN where the engagement is not active.
+    """
+    n, E = len(ticks), len(eng)
+    active = np.zeros((n, E), dtype=bool)
+    x = np.full((n, E), np.nan)
+    y = np.full((n, E), np.nan)
+    for j, r in enumerate(eng.iter_rows(named=True)):
+        ts = np.asarray(r["track_start"])
+        idx = np.searchsorted(ts, ticks, side="right") - 1
+        on = (ticks >= r["start_tick"]) & (ticks <= r["end_tick"]) & (idx >= 0)
+        active[:, j] = on
+        x[on, j] = np.asarray(r["track_x"])[idx[on]]
+        y[on, j] = np.asarray(r["track_y"])[idx[on]]
+    return active, x, y
 
 
 def onset_labels(ticks: np.ndarray, eng: pl.DataFrame, centers: np.ndarray, horizon_s: float = 15.0):
