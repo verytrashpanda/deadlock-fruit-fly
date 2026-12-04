@@ -29,3 +29,7 @@ logs failures to `data/failures.tsv`.
 ## Data sources
 
 See [docs/data-sources.md](docs/data-sources.md).
+
+## Minimap render
+
+`fight_heatmap.py` draws the predicted fight-start heat over the minimap. Put a minimap image at `assets/Map_colored.png` (from the Deadlock wiki; game art, so it is git-ignored and not redistributed). World to image pixels is a linear fit to walker and patron positions, with about 10 px of error on the art.

@@ -32,6 +32,7 @@ ap.add_argument("--quiet", type=float, default=10.0)
 ap.add_argument("--holdout", type=int, default=100)
 ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--render", default="renders/heatmap.png")
+ap.add_argument("--minimap", default="assets/Map_colored.png")
 args = ap.parse_args()
 K = args.zones
 
@@ -116,14 +117,32 @@ print(
     f"  mean probability on the true zone: model {Pz[np.arange(len(yz)), yz].mean():.3f}  prior {pz_prior[yz].mean():.3f}"
 )
 
-# Render: for held-out engagements show the heatmap at 15 s, 8 s and 2 s before the fight starts.
+# Render over the minimap: heat for each held-out engagement at 15 s, 8 s and 2 s before it starts.
+# World -> minimap pixels is a linear fit to walker and patron positions (about 10 px residual on the art).
+MM_AX, MM_BX, MM_AY, MM_BY = 0.023408, 249.50, -0.025093, 281.93
+
+
+def to_px(x, y):
+    return MM_AX * x + MM_BX, MM_AY * y + MM_BY
+
+
+def heat_image(p, shape, sigma=1800.0):
+    """Smooth heat: each zone contributes a Gaussian blob weighted by its probability."""
+    h, w = shape
+    px, py = np.meshgrid(np.arange(w), np.arange(h))
+    wx, wy = (px - MM_BX) / MM_AX, (py - MM_BY) / MM_AY
+    out = np.zeros(shape, dtype=np.float32)
+    for k in range(K):
+        out += p[k] * np.exp(-((wx - centers[k, 0]) ** 2 + (wy - centers[k, 1]) ** 2) / (2 * sigma**2))
+    return out
+
+
 if args.render:
+    from PIL import Image
+
+    mm = np.asarray(Image.open(args.minimap).convert("RGBA"))
     os.makedirs(os.path.dirname(args.render) or ".", exist_ok=True)
-    lo = np.array([-10000, -10000])
-    hi = np.array([10000, 10000])
-    gx, gy = np.meshgrid(np.linspace(lo[0], hi[0], 300), np.linspace(lo[1], hi[1], 300))
-    cell_zone = ((gx[..., None] - centers[:, 0]) ** 2 + (gy[..., None] - centers[:, 1]) ** 2).argmin(-1)
-    vmax = np.percentile(P[:, :K], 99.5)
+    inside = mm[..., 3] > 0
     pick = []
     for mid in test_ids:
         m, lab, eng = data[mid]
@@ -131,41 +150,41 @@ if args.render:
             pick.append((mid, s))
         if len(pick) == 3:
             break
-    fig, axes = plt.subplots(len(pick), 3, figsize=(15, 5 * len(pick)), facecolor="#101418")
     row_of = {(int(a), int(b)): i for i, (a, b) in enumerate(rows_te)}
-    for r_i, (mid, s) in enumerate(pick):
+    fig, axes = plt.subplots(len(pick), 3, figsize=(15, 5.6 * len(pick)), facecolor="#0b0e11")
+    vmax = None
+    frames = []
+    for mid, s in pick:
         m, lab, _ = data[mid]
-        for c_i, lead in enumerate((15, 8, 2)):
-            ax = axes[r_i, c_i]
-            tgt = s["start_tick"] - lead * fl.TICK_RATE
-            ti = int(np.abs(m["tick"] - tgt).argmin())
+        for lead in (15, 8, 2):
+            ti = int(np.abs(m["tick"] - (s["start_tick"] - lead * fl.TICK_RATE)).argmin())
             key = (mid, int(m["tick"][ti]))
-            if key in row_of:
-                p = P[row_of[key], :K]
-            else:  # tick is inside an earlier engagement or lacks a horizon: predict anyway for display
-                p = model.predict_proba(ff.derive(m, centers)[0][ti : ti + 1])[0, :K]
-            ax.imshow(
-                p[cell_zone],
-                extent=(lo[0], hi[0], lo[1], hi[1]),
-                origin="lower",
-                cmap="inferno",
-                vmin=0,
-                vmax=vmax,
-                alpha=0.85,
+            p = (
+                P[row_of[key], :K]
+                if key in row_of
+                else model.predict_proba(ff.derive(m, centers)[0][ti : ti + 1])[0, :K]
             )
-            for t, col in ((m["team"][ti], "#4da3ff"), (~m["team"][ti], "#ffb347")):
-                a = m["alive"][ti] & t
-                ax.scatter(m["x"][ti][a], m["y"][ti][a], s=90, c=col, edgecolors="white", linewidths=1.2, zorder=3)
-            ax.scatter([s["x"]], [s["y"]], marker="*", s=420, c="#40ff7a", edgecolors="black", zorder=4)
-            ax.set_xlim(lo[0], hi[0])
-            ax.set_ylim(lo[1], hi[1])
-            ax.set_aspect("equal")
-            ax.set_xticks([])
-            ax.set_yticks([])
-            ax.set_title(f"match {mid}: {lead}s before fight   P(any)={p.sum():.2f}", color="white", fontsize=11)
+            frames.append((mid, s, lead, ti, p, heat_image(p, mm.shape[:2])))
+    vmax = max(f[5].max() for f in frames)
+    for ax, (mid, s, lead, ti, p, heat) in zip(axes.ravel(), frames):
+        m = data[mid][0]
+        base = np.zeros_like(mm)
+        base[...] = mm
+        base[..., :3] = (base[..., :3] * 0.55).astype(np.uint8)  # dim the art so the heat reads
+        ax.imshow(base)
+        alpha = np.clip(heat / vmax, 0, 1) ** 0.8 * 0.85 * inside
+        ax.imshow(np.ma.masked_where(~inside, heat), cmap="inferno", vmin=0, vmax=vmax, alpha=alpha)
+        for mask, fc, ec in ((m["team"][ti], "white", "black"), (~m["team"][ti], "black", "white")):
+            a = m["alive"][ti] & mask
+            ax.scatter(*to_px(m["x"][ti][a], m["y"][ti][a]), s=85, c=fc, edgecolors=ec, linewidths=2, zorder=3)
+        ax.scatter(*to_px(s["x"], s["y"]), marker="*", s=520, c="#40ff7a", edgecolors="black", linewidths=1.5, zorder=4)
+        ax.set_axis_off()
+        ax.set_title(f"{lead}s before  |  P(fight within 15s) = {p.sum():.2f}\nmatch {mid}", color="white", fontsize=12)
     fig.suptitle(
-        "Predicted fight start location (heat), living players (blue/orange), actual start (green star)", color="white"
+        "Predicted fight start (heat) | white / black = the two teams' living players | green star = where it began",
+        color="white",
+        fontsize=13,
     )
-    fig.tight_layout()
-    fig.savefig(args.render, dpi=70, facecolor=fig.get_facecolor())
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    fig.savefig(args.render, dpi=75, facecolor=fig.get_facecolor())
     print("wrote", args.render)

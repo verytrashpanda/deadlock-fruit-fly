@@ -43,3 +43,4 @@ lightning_logs/
 .idea/
 .DS_Store
 renders/
+assets/
