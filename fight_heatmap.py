@@ -302,7 +302,9 @@ if args.video:
     Xs_tr, ys_tr = _stack(train_ids)
     struct_model = omod._lgb(args.seed).fit(Xs_tr, ys_tr)
     sres = omod.structure_rows(m, eng)
-    sts_v = omod._structs(m)
+    sts_v, frac_v = omod.struct_state(m)
+    spos = np.array([to_px(s["x"], s["y"]) for s in sts_v])
+    owner_w = np.array([s["is_a"] for s in sts_v])
     p_fall = np.full((len(ticks), len(sts_v)), np.nan)
     if sres is not None:
         p_fall[sres[4][:, 0], sres[4][:, 1]] = struct_model.predict_proba(sres[0])[:, 1]
@@ -369,6 +371,9 @@ if args.video:
     ]
     win_txt = [ax.text(0, 0, "", color="white", fontsize=12, weight="bold", zorder=7, ha="center", va="bottom",
                        bbox={"facecolor": "#ff3b3b", "alpha": 0.85, "pad": 2, "edgecolor": "none"}) for _ in range(3)]  # fmt: skip
+    gone = ax.scatter([], [], s=330, marker="X", c="#ff2a2a", edgecolors="black", linewidths=1.5, zorder=3)
+    hurt = ax.scatter([], [], s=360, facecolors="none", edgecolors="#ffd400", linewidths=3, zorder=3)
+    left_txt = fig.text(0.76, 0.895, "", color="#cccccc", fontsize=13)
     warn = ax.scatter([], [], s=520, marker="D", facecolors="none", edgecolors="#ff8c1a", linewidths=3, zorder=4)
     warn_txt = [
         ax.text(0, 0, "", color="#ff8c1a", fontsize=10, weight="bold", zorder=6, ha="left", va="top") for _ in range(8)
@@ -408,7 +413,7 @@ if args.video:
     fig.text(
         0.54,
         0.05,
-        "white / black = the two teams   |   heat = where new fights will start\ngold 1-3 = who to watch   |   red glow = likely to die in 10 s\nfight label = who is ahead, and each team's chance of an objective\norange diamond = structure likely to fall within 60 s",
+        "white / black = the two teams   |   heat = where new fights will start\ngold 1-3 = who to watch   |   red glow = likely to die in 10 s\nfight label = who is ahead, and each team's chance of an objective\norange diamond = structure likely to fall in 60 s  |  red X = destroyed  |  ring = damaged",
         color="#888",
         fontsize=8.5,
     )
@@ -453,6 +458,13 @@ if args.video:
                 tx.set_position((wx, wy - 42))
             else:
                 tx.set_text("")
+        fr = frac_v[i]
+        dead = fr <= 0
+        gone.set_offsets(spos[dead] if dead.any() else np.empty((0, 2)))
+        dmg_ = (fr > 0) & (fr < 0.995)
+        hurt.set_offsets(spos[dmg_] if dmg_.any() else np.empty((0, 2)))
+        hurt.set_edgecolors(plt.cm.RdYlGn(fr[dmg_]) if dmg_.any() else "none")
+        left_txt.set_text(f"structures  W {int(((~dead) & owner_w).sum())} | B {int(((~dead) & ~owner_w).sum())}")
         pf = p_fall[i]
         hot_s = np.flatnonzero(pf >= 0.10)
         pos_s = np.array([to_px(sts_v[j]["x"], sts_v[j]["y"]) for j in hot_s]).reshape(-1, 2)
