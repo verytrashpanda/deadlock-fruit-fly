@@ -35,3 +35,7 @@ Valve replay URLs return 404 for matches older than about 30 days (HEAD check: a
 ## Lake query hang
 
 A `group by match_id` over `match_player` that returns rows hangs for windows longer than about 12 hours (12h: 1s; 18h+: never returns). Scan in 6h chunks.
+
+## Snapshot quirks (verified 2026-12-04, 496 pilot matches)
+
+About 40% of `players.parquet` ticks omit at least one of the 12 players. Missing rows look like dead or absent players, so treat them as not alive rather than dropping the tick (dropping biases towards fights with no deaths). 4 of 496 matches do not have 6 players per side. There is no team column; use the side of the map (sign of y) at the first snapshot. No ultimate-cast event exists, and `enemy_minimap_ticks` is not exported.
