@@ -24,6 +24,7 @@ from sklearn.metrics import log_loss, roc_auc_score
 import fight_features as ff
 import fight_labels as fl
 import fight_outcome as fout
+import minimap_state as mstate_mod
 import objective_model as omod
 import player_model as pmod
 import win_model as wmod
@@ -359,7 +360,8 @@ if args.video:
 
     fig = plt.figure(figsize=(12.8, 7.2), dpi=100, facecolor="#0b0e11")
     ax = fig.add_axes((0.02, 0.03, 0.46, 0.94))
-    ax.imshow(dim)
+    mstate = mstate_mod.MinimapState(mm, spos)
+    bg_im = ax.imshow(dim)
     heat_im = ax.imshow(np.zeros((h, w)), cmap="inferno", vmin=0, vmax=vmax, alpha=np.zeros((h, w)))
     sc_a = ax.scatter([], [], s=95, c="white", edgecolors="black", linewidths=2, zorder=3)
     sc_b = ax.scatter([], [], s=95, c="black", edgecolors="white", linewidths=2, zorder=3)
@@ -413,7 +415,7 @@ if args.video:
     fig.text(
         0.54,
         0.05,
-        "white / black = the two teams   |   heat = where new fights will start\ngold 1-3 = who to watch   |   red glow = likely to die in 10 s\nfight label = who is ahead, and each team's chance of an objective\norange diamond = structure likely to fall in 60 s  |  red X = destroyed  |  ring = damaged",
+        "white / black = the two teams   |   heat = where new fights will start\ngold 1-3 = who to watch   |   red glow = likely to die in 10 s\nfight label = who is ahead, and each team's chance of an objective\norange diamond = structure likely to fall in 60 s  |  icon gone = destroyed  |  ring = damaged",
         color="#888",
         fontsize=8.5,
     )
@@ -460,7 +462,11 @@ if args.video:
                 tx.set_text("")
         fr = frac_v[i]
         dead = fr <= 0
-        gone.set_offsets(spos[dead] if dead.any() else np.empty((0, 2)))
+        comp = mstate.render(~dead)
+        comp[..., :3] = (comp[..., :3] * 0.55).astype(np.uint8)
+        bg_im.set_data(comp)
+        lost = dead & ~mstate.matched  # icons that could not be cut out are marked instead
+        gone.set_offsets(spos[lost] if lost.any() else np.empty((0, 2)))
         dmg_ = (fr > 0) & (fr < 0.995)
         hurt.set_offsets(spos[dmg_] if dmg_.any() else np.empty((0, 2)))
         hurt.set_edgecolors(plt.cm.RdYlGn(fr[dmg_]) if dmg_.any() else "none")

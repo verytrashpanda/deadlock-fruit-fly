@@ -39,3 +39,20 @@ A `group by match_id` over `match_player` that returns rows hangs for windows lo
 ## Snapshot quirks (verified 2026-12-04, 496 pilot matches)
 
 About 40% of `players.parquet` ticks omit at least one of the 12 players. Missing rows look like dead or absent players, so treat them as not alive rather than dropping the tick (dropping biases towards fights with no deaths). 4 of 496 matches do not have 6 players per side. There is no team column; use the side of the map (sign of y) at the first snapshot. No ultimate-cast event exists, and `enemy_minimap_ticks` is not exported.
+
+## Night Shift data (checked 2026-12-04)
+
+- **Match IDs.** `data/matches.json` in the public repo `Jonesyboy07/dlns-stats-site` (MIT) lists every Night Shift
+  match: 473 valid IDs over 59 weekly shows plus Night Shift Open 1 (IDs from 38.78M to 112.7M). Night Shift also shows
+  a replay code on screen for every broadcast match.
+- **Valve replays expire.** Private-lobby matches behave like ranked ones: sampled matches older than about a month
+  returned no demo URL or a 404 (12 per day sampled; only November matches had working URLs, and not all).
+- **Archive.** The same site's `backend/demo_parsing/source.py` reads from a "replay share" (a Filebrowser share
+  holding a zip per match, each containing a zstd `.dem`), described as keeping demos long after Valve deletes them.
+  The share URL is not in the repo; ask the site owner.
+- **Public JSON from that site** (hobby project, be gentle): `/db/matches/<id>/positions` returns every player's
+  position at 1 s steps for the whole match, `/db/matches/<id>/events` returns deaths, objective kills and purchases,
+  and `/db/matches/<id>/demo` returns per-second souls and damage where a demo was parsed. Spot checks: positions were
+  available for weeks 1 and 59; the demo endpoint was empty for both.
+- **Live.** deadlock-api has `GET /v1/matches/demo/live/query` (SQL over a match's live broadcast, streamed over
+  Server-Sent Events; spectating a `match_id` without a key is limited to 6 requests per hour).
