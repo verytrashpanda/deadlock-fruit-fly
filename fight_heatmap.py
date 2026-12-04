@@ -24,6 +24,7 @@ from sklearn.metrics import log_loss, roc_auc_score
 import fight_features as ff
 import fight_labels as fl
 import fight_outcome as fout
+import lake_objectives as lake_obj
 import minimap_state as mstate_mod
 import objective_model as omod
 import player_model as pmod
@@ -360,7 +361,17 @@ if args.video:
 
     fig = plt.figure(figsize=(12.8, 7.2), dpi=100, facecolor="#0b0e11")
     ax = fig.add_axes((0.02, 0.03, 0.46, 0.94))
-    mstate = mstate_mod.MinimapState(mm, spos)
+    # Lane Guardians (Tier 1 Walkers) are not in the parsed replay data; their destroy times come from the lake.
+    G_PX = {(True, 1): (87, 235), (True, 4): (250, 240), (True, 6): (441, 238),
+            (False, 1): (60, 325), (False, 4): (250, 322), (False, 6): (415, 328)}  # fmt: skip
+    g_keys = list(G_PX)
+    g_px = np.array([G_PX[k] for k in g_keys], float)
+    st0 = lake_obj.start_time_of(mid)
+    t1 = lake_obj.tier1_times(mid, st0) if st0 is not None else {}
+    g_when = np.array([t1[k] if t1.get(k) is not None else np.inf for k in g_keys], float)
+    g_white = np.array([k[0] for k in g_keys])
+    mstate = mstate_mod.MinimapState(mm, np.vstack([spos, g_px]))
+    n_s = len(spos)
     bg_im = ax.imshow(dim)
     heat_im = ax.imshow(np.zeros((h, w)), cmap="inferno", vmin=0, vmax=vmax, alpha=np.zeros((h, w)))
     sc_a = ax.scatter([], [], s=95, c="white", edgecolors="black", linewidths=2, zorder=3)
@@ -462,15 +473,19 @@ if args.video:
                 tx.set_text("")
         fr = frac_v[i]
         dead = fr <= 0
-        comp = mstate.render(~dead)
+        g_dead = t_s[i] >= g_when
+        comp = mstate.render(np.concatenate([~dead, ~g_dead]))
         comp[..., :3] = (comp[..., :3] * 0.55).astype(np.uint8)
         bg_im.set_data(comp)
-        lost = dead & ~mstate.matched  # icons that could not be cut out are marked instead
-        gone.set_offsets(spos[lost] if lost.any() else np.empty((0, 2)))
+        lost = np.concatenate([dead, g_dead]) & ~mstate.matched  # icons that could not be cut out are marked instead
+        all_px = np.vstack([spos, g_px])
+        gone.set_offsets(all_px[lost] if lost.any() else np.empty((0, 2)))
         dmg_ = (fr > 0) & (fr < 0.995)
         hurt.set_offsets(spos[dmg_] if dmg_.any() else np.empty((0, 2)))
         hurt.set_edgecolors(plt.cm.RdYlGn(fr[dmg_]) if dmg_.any() else "none")
-        left_txt.set_text(f"structures  W {int(((~dead) & owner_w).sum())} | B {int(((~dead) & ~owner_w).sum())}")
+        left_txt.set_text(
+            f"structures  W {int(((~dead) & owner_w).sum() + ((~g_dead) & g_white).sum())} | B {int(((~dead) & ~owner_w).sum() + ((~g_dead) & ~g_white).sum())}"
+        )
         pf = p_fall[i]
         hot_s = np.flatnonzero(pf >= 0.10)
         pos_s = np.array([to_px(sts_v[j]["x"], sts_v[j]["y"]) for j in hot_s]).reshape(-1, 2)
