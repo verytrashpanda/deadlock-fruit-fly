@@ -6,6 +6,7 @@ requires-python = ">=3.11"
 dependencies = [
     "boon-deadlock",
     "duckdb",
+    "numpy>=2.4.6",
     "polars",
     "pyarrow",
     "pytz",
