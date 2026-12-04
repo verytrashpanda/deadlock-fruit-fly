@@ -404,13 +404,13 @@ if args.video:
     clock = fig.text(0.54, 0.88, "", color="white", fontsize=34, weight="bold")
     status = fig.text(0.54, 0.81, "", color="#ffb347", fontsize=18)
     live = fig.text(0.54, 0.76, "", color="#ff3b3b", fontsize=15)
-    info = fig.text(0.54, 0.13, "", color="#cccccc", fontsize=14)
+    info = fig.text(0.54, 0.145, "", color="#cccccc", fontsize=14)
     fig.text(
         0.54,
         0.05,
         "white / black = the two teams   |   heat = where new fights will start\ngold 1-3 = who to watch   |   red glow = likely to die in 10 s\nfight label = who is ahead, and each team's chance of an objective\norange diamond = structure likely to fall within 60 s",
         color="#888",
-        fontsize=10,
+        fontsize=8.5,
     )
 
     os.makedirs(os.path.dirname(args.video) or ".", exist_ok=True)
