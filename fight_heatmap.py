@@ -199,7 +199,7 @@ if args.render:
             cmap="inferno",
             vmin=0,
             vmax=vmax,
-            alpha=np.clip(heat / vmax, 0, 1) ** 0.6 * 0.9 * inside,
+            alpha=np.clip(heat / vmax, 0, 1) ** 0.9 * 0.7 * inside,
         )
         for mask, fc, ec in ((m["team"][ti], "white", "black"), (~m["team"][ti], "black", "white")):
             a = m["alive"][ti] & mask
@@ -240,7 +240,7 @@ if args.video:
     ticks = m["tick"]
     t_s = ticks / fl.TICK_RATE
     h, w = mm.shape[:2]
-    vmax = np.percentile(np.tensordot(Pm, G, axes=1).max((1, 2)), 70)
+    vmax = np.percentile(np.tensordot(Pm, G, axes=1).max((1, 2)), 95)
 
     fig = plt.figure(figsize=(12.8, 7.2), dpi=100, facecolor="#0b0e11")
     ax = fig.add_axes((0.02, 0.03, 0.46, 0.94))
@@ -285,7 +285,7 @@ if args.video:
     for i in range(len(ticks)):
         heat = np.tensordot(Pm[i], G, axes=1)
         heat_im.set_data(heat)
-        heat_im.set_alpha(np.clip(heat / vmax, 0, 1) ** 0.6 * 0.9 * inside)
+        heat_im.set_alpha(np.clip(heat / vmax, 0, 1) ** 0.9 * 0.7 * inside)
         a_ = m["alive"][i] & m["team"][i]
         b_ = m["alive"][i] & ~m["team"][i]
         sc_a.set_offsets(np.column_stack(to_px(m["x"][i][a_], m["y"][i][a_])))
