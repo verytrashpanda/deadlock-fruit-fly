@@ -23,6 +23,7 @@ from sklearn.metrics import log_loss, roc_auc_score
 
 import fight_features as ff
 import fight_labels as fl
+import player_model as pmod
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -282,12 +283,34 @@ if args.video:
     h, w = mm.shape[:2]
     vmax = np.percentile(np.tensordot(Pm, G, axes=1).max((1, 2)), 95)
 
+    # Per-player risk and who-to-watch from the player model (trained on the same training matches).
+    pdata = {i: data[i] for i in train_ids + [mid]}
+    Xp, lp, _, _, _ = pmod.assemble(pdata, train_ids, 10.0, stride=2)
+    pm = pmod.PlayerModel(args.seed).fit(Xp, lp)
+    Xm, _, _, ixm = pmod.build_rows(m, eng, 10.0)
+    p_die, _, _, watch = pm.predict(Xm)
+    risk = np.full((len(ticks), 12), np.nan)
+    rank = np.full((len(ticks), 12), 99)
+    risk[ixm[:, 0], ixm[:, 1]] = p_die
+    for ti in np.unique(ixm[:, 0]):
+        sel = ixm[:, 0] == ti
+        order = (-watch[sel]).argsort()
+        r = np.empty(sel.sum(), int)
+        r[order] = np.arange(sel.sum())
+        rank[ti, ixm[sel, 1]] = r
+
     fig = plt.figure(figsize=(12.8, 7.2), dpi=100, facecolor="#0b0e11")
     ax = fig.add_axes((0.02, 0.03, 0.46, 0.94))
     ax.imshow(dim)
     heat_im = ax.imshow(np.zeros((h, w)), cmap="inferno", vmin=0, vmax=vmax, alpha=np.zeros((h, w)))
     sc_a = ax.scatter([], [], s=95, c="white", edgecolors="black", linewidths=2, zorder=3)
     sc_b = ax.scatter([], [], s=95, c="black", edgecolors="white", linewidths=2, zorder=3)
+    glow = ax.scatter([], [], s=900, c="#ff3b3b", alpha=0.35, linewidths=0, zorder=2)
+    gold = ax.scatter([], [], s=420, facecolors="none", edgecolors="#ffd400", linewidths=3.5, zorder=4)
+    gold_txt = [
+        ax.text(0, 0, "", color="#ffd400", fontsize=12, weight="bold", zorder=6, ha="left", va="bottom")
+        for _ in range(3)
+    ]
     ring = ax.scatter([], [], s=2600, facecolors="none", edgecolors="#ff3b3b", linewidths=4, zorder=4)
     ax.set_axis_off()
     tl = fig.add_axes((0.54, 0.40, 0.44, 0.27), facecolor="#12171c")
@@ -311,7 +334,7 @@ if args.video:
     fig.text(
         0.54,
         0.05,
-        "white / black = the two teams   |   heat = predicted start of new fights",
+        "white / black = the two teams   |   heat = predicted start of new fights\ngold 1-3 = who to watch   |   red glow = likely to die within 10 s",
         color="#888",
         fontsize=10,
     )
@@ -330,6 +353,19 @@ if args.video:
         b_ = m["alive"][i] & ~m["team"][i]
         sc_a.set_offsets(np.column_stack(to_px(m["x"][i][a_], m["y"][i][a_])))
         sc_b.set_offsets(np.column_stack(to_px(m["x"][i][b_], m["y"][i][b_])))
+        px_, py_ = to_px(m["x"][i], m["y"][i])
+        hot = alive_now = m["alive"][i]
+        hot = alive_now & (risk[i] > 0.25)
+        glow.set_offsets(np.column_stack([px_[hot], py_[hot]]) if hot.any() else np.empty((0, 2)))
+        top3 = alive_now & (rank[i] < 3)
+        gold.set_offsets(np.column_stack([px_[top3], py_[top3]]) if top3.any() else np.empty((0, 2)))
+        for k, tx in enumerate(gold_txt):
+            who = np.flatnonzero(alive_now & (rank[i] == k))
+            if len(who):
+                tx.set_position((px_[who[0]] + 9, py_[who[0]] - 9))
+                tx.set_text(str(k + 1))
+            else:
+                tx.set_text("")
         act = active_positions(mid, i)
         ring.set_offsets(np.column_stack(to_px(act[:, 0], act[:, 1])) if len(act) else np.empty((0, 2)))
         live.set_text(f"{len(act)} fight{'s' if len(act) != 1 else ''} under way" if len(act) else "")

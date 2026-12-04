@@ -11,7 +11,21 @@ import polars as pl
 
 import fight_labels as fl
 
-COLS = ["tick", "steam_id", "x", "y", "health", "max_health", "is_alive", "souls"]
+COLS = [
+    "tick",
+    "steam_id",
+    "x",
+    "y",
+    "health",
+    "max_health",
+    "is_alive",
+    "souls",
+    "hero_id",
+    "kills",
+    "deaths",
+    "hero_damage",
+    "level",
+]
 DEAD_DIST = 30000.0
 
 
@@ -59,7 +73,10 @@ def load_match(d: str) -> dict | None:
         grid.join(p, on=["tick", "steam_id"], how="left")
         .sort("steam_id", "tick")
         .with_columns(
-            pl.col("souls").forward_fill().over("steam_id"), pl.col("max_health").forward_fill().over("steam_id")
+            *[
+                pl.col(c).forward_fill().over("steam_id")
+                for c in ("souls", "max_health", "kills", "deaths", "hero_damage", "level", "hero_id")
+            ]
         )
         .with_columns(
             pl.col("is_alive").fill_null(False),
@@ -68,6 +85,7 @@ def load_match(d: str) -> dict | None:
             pl.col("y").fill_null(0.0),
             pl.col("souls").fill_null(0),
             pl.col("max_health").fill_null(1),
+            *[pl.col(c).fill_null(0) for c in ("kills", "deaths", "hero_damage", "level", "hero_id")],
         )
         .sort("tick", "steam_id")
     )
@@ -84,6 +102,12 @@ def load_match(d: str) -> dict | None:
         "hp": (p["health"] / p["max_health"].clip(lower_bound=1)).to_numpy().reshape(n, 12).astype(np.float32),
         "alive": a("is_alive", bool),
         "souls": a("souls"),
+        "kills": a("kills"),
+        "deaths": a("deaths"),
+        "dmg": a("hero_damage"),
+        "level": a("level"),
+        "hero": a("hero_id", np.int32),
+        "maxhp": a("max_health"),
         "team": a("team", bool),
     }
 
