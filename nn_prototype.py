@@ -104,9 +104,10 @@ def stack(parts):
 
 
 class Net(nn.Module):
-    def __init__(self, fp, gd, n_hero, centers, d=96, layers=3, heads=4, heat=False):
+    def __init__(self, fp, gd, n_hero, centers, d=96, layers=3, heads=4, heat=False, detach_heat=False):
         super().__init__()
         self.heat = heat
+        self.detach_heat = detach_heat
         self.k = K_WIN
         self.p_proj = nn.Linear(fp, d)
         self.g_proj = nn.Linear(gd, d)
@@ -149,9 +150,10 @@ class Net(nn.Module):
         last = x[:, : K * N].reshape(B, K, N, -1)[:, -1]
         if not self.heat:
             return zone, self.die_head(last).squeeze(-1), None, None
-        any_logit = self.any_head(x[:, K * N : K * N + K].mean(1)).squeeze(-1)
+        xh = x.detach() if self.detach_heat else x
+        any_logit = self.any_head(xh[:, K * N : K * N + K].mean(1)).squeeze(-1)
         q = self.cell_q(self.cell_feat)[None].expand(B, -1, -1)
-        a, _ = self.cross(q, x, x, need_weights=False)
+        a, _ = self.cross(q, xh, xh, need_weights=False)
         hq = self.cross_ln(q + a)
         hq = hq + self.cross_mlp(hq)
         return zone, self.die_head(last).squeeze(-1), any_logit, self.heat_out(hq).squeeze(-1)
@@ -190,7 +192,14 @@ def main():
     ap.add_argument("--any-w", type=float, default=1.0, help="loss weight of the any-fight head")
     ap.add_argument("--heat", action="store_true", help="add the continuous heat-map head")
     ap.add_argument("--events", choices=("parser", "snapshots"), default="parser", help="how fights are defined")
-    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=0, help="initialisation and batch order; the match split never changes")
+    ap.add_argument("--split-seed", type=int, default=0, help="match split and zones (keep 0 to stay comparable)")
+    ap.add_argument(
+        "--heat-detach", action="store_true", help="heat head reads the trunk without sending gradients to it"
+    )
+    ap.add_argument("--auto-weights", action="store_true", help="learn the task loss weights (uncertainty weighting)")
+    ap.add_argument("--skip-test", action="store_true", help="do not evaluate the held-out matches (for sweeps)")
+    ap.add_argument("--out", default="", help="write the configuration and results to this JSON file")
     args = ap.parse_args()
     global K_WIN, FOURIER
     K_WIN, FOURIER = args.window, args.fourier
@@ -208,7 +217,7 @@ def main():
         if args.limit_matches and len(data) >= args.limit_matches:
             break
     mids = np.array(sorted(data))
-    np.random.default_rng(args.seed).shuffle(mids)
+    np.random.default_rng(args.split_seed).shuffle(mids)
     n_hold = min(100, len(mids) // 5)
     test_ids, train_ids = mids[:n_hold].tolist(), mids[n_hold:].tolist()
     val_ids, train_ids = train_ids[:60], train_ids[60:]
@@ -218,7 +227,7 @@ def main():
     pts = np.concatenate(
         [data[i][1][["x", "y"]].to_numpy() for i in train_ids] + [rot[i][1][["x", "y"]].to_numpy() for i in rot]
     )
-    centers = KMeans(args.zones, n_init=5, random_state=args.seed).fit(pts).cluster_centers_
+    centers = KMeans(args.zones, n_init=5, random_state=args.split_seed).fit(pts).cluster_centers_
 
     t0 = time.time()
     tr_parts = [prep_match(*data[i], centers)[0] for i in train_ids] + [prep_match(*rot[i], centers)[0] for i in rot]
@@ -238,7 +247,10 @@ def main():
         TR["P"].shape[-1], TR["G"].shape[-1], len(heroes) + 1, centers, d=args.d, layers=args.layers, heat=args.heat
     ).to(dev)
     print(f"parameters: {sum(p.numel() for p in net.parameters()) / 1e6:.2f}M")
-    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=0.01)
+    log_var = nn.Parameter(torch.zeros(4, device=dev))  # one per task: zone, die, heat, any
+    opt = torch.optim.AdamW(
+        list(net.parameters()) + ([log_var] if args.auto_weights else []), lr=args.lr, weight_decay=0.01
+    )
     total = args.epochs * ((len(TR["full"]) + args.bs - 1) // args.bs)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=total, pct_start=0.1)
     bce = nn.BCEWithLogitsLoss(reduction="none")
@@ -343,11 +355,11 @@ def main():
             acc += t.sum(0).cpu().numpy()
         prior_heat = acc / acc.sum()
 
-    best, best_state = 1e9, None
+    best, best_state, best_mv = 1e9, None, None
     train_idx = np.flatnonzero(TR["full"] | TR["dvalid"].any(1))
     for ep in range(args.epochs):
         t0 = time.time()
-        order = np.random.default_rng(ep).permutation(train_idx)
+        order = np.random.default_rng(1000 * args.seed + ep).permutation(train_idx)
         tot = 0.0
         for g, P, hero, G in batches(TR, order, args.bs, dev, gmean, gstd, hero_map):
             yz = torch.from_numpy(TR["yz"][g].astype(np.float32)).to(dev)
@@ -358,7 +370,7 @@ def main():
                 z, dd, al, hl = net(P, hero, G)
             lz = (bce(z.float(), yz).mean(1) * fz).sum() / fz.sum().clamp(min=1)
             ld = (bce(dd.float(), yd) * vd).sum() / vd.sum().clamp(min=1)
-            loss = lz + 0.5 * ld
+            terms = [lz, ld]
             if args.heat:
                 ox, oy, on = (torch.from_numpy(TR[k][g]).to(dev) for k in ("ox", "oy", "on"))
                 anyy = on.any(1).float()
@@ -366,7 +378,12 @@ def main():
                 pos = fz * anyy
                 lh = (-(t * torch.log_softmax(hl.float(), -1)).sum(1) * pos).sum() / pos.sum().clamp(min=1)
                 la = (bce(al.float(), anyy) * fz).sum() / fz.sum().clamp(min=1)
-                loss = loss + args.heat_w * lh + args.any_w * la
+                terms += [lh, la]
+            if args.auto_weights:
+                loss = sum(0.5 * torch.exp(-log_var[i]) * t + 0.5 * log_var[i] for i, t in enumerate(terms))
+            else:
+                w = [1.0, 0.5, args.heat_w, args.any_w]
+                loss = sum(w[i] * t for i, t in enumerate(terms))
             opt.zero_grad(set_to_none=True)
             loss.backward()
             nn.utils.clip_grad_norm_(net.parameters(), 1.0)
@@ -381,12 +398,22 @@ def main():
             flush=True,
         )
         if mv["zone log loss"] < best:
-            best, best_state = mv["zone log loss"], {k: v.clone() for k, v in net.state_dict().items()}
+            best, best_state, best_mv = mv["zone log loss"], {k: v.clone() for k, v in net.state_dict().items()}, mv
     net.load_state_dict(best_state)
-    mt = metrics(TE, *evaluate(TE), baselines=prior_heat)
-    print("HELD-OUT (best validation epoch):")
-    for k, v in mt.items():
+    mt = None if args.skip_test else metrics(TE, *evaluate(TE), baselines=prior_heat)
+    print("VALIDATION (best epoch):")
+    for k, v in best_mv.items():
         print(f"  {k:36s} {v:.4f}")
+    if mt is not None:
+        print("HELD-OUT (best validation epoch):")
+        for k, v in mt.items():
+            print(f"  {k:36s} {v:.4f}")
+    if args.out:
+        import json
+
+        with open(args.out, "w") as f:
+            json.dump({"config": vars(args), "validation": {k: float(v) for k, v in best_mv.items()},
+                       "held_out": None if mt is None else {k: float(v) for k, v in mt.items()}}, f, indent=1)  # fmt: skip
 
 
 if __name__ == "__main__":
