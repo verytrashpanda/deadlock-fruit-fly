@@ -24,6 +24,7 @@ from sklearn.metrics import log_loss, roc_auc_score
 import fight_features as ff
 import fight_labels as fl
 import fight_outcome as fout
+import objective_model as omod
 import player_model as pmod
 import win_model as wmod
 
@@ -292,6 +293,45 @@ if args.video:
     win_a = np.full((len(ticks), len(eng)), np.nan)
     win_a[ixa[:, 0], ixa[:, 1]] = om.predict(Xa, Xsa)
 
+    # Objectives: structures about to fall, Mid Boss, and what winning this fight is worth.
+    def _stack(ids):
+        parts = [omod.structure_rows(*data[i]) for i in ids]
+        parts = [(p[0][::3], p[1][::3]) for p in parts if p is not None]
+        return np.vstack([p[0] for p in parts]), np.concatenate([p[1] for p in parts])
+
+    Xs_tr, ys_tr = _stack(train_ids)
+    struct_model = omod._lgb(args.seed).fit(Xs_tr, ys_tr)
+    sres = omod.structure_rows(m, eng)
+    sts_v = omod._structs(m)
+    p_fall = np.full((len(ticks), len(sts_v)), np.nan)
+    if sres is not None:
+        p_fall[sres[4][:, 0], sres[4][:, 1]] = struct_model.predict_proba(sres[0])[:, 1]
+    bparts = [omod.boss_rows(data[i][0]) for i in train_ids]
+    boss_model = omod._lgb(args.seed, leaves=7, mc=100).fit(
+        np.vstack([b[0] for b in bparts]), np.concatenate([b[1] for b in bparts])
+    )
+    Xbv, _, _ = omod.boss_rows(m, horizon_ticks=0)
+    ev_t_, ev_sp_ = m["obj"]["boss_events"]
+    jb = np.searchsorted(ev_t_, ticks, side="right") - 1
+    boss_up = np.where(jb >= 0, ev_sp_[np.maximum(jb, 0)], True)
+    p_boss = np.full(len(ticks), np.nan)
+    p_boss[boss_up] = boss_model.predict_proba(Xbv)[:, 1]
+    crows = [omod.conversion_rows(*data[i]) for i in train_ids]
+    crows = [c for c in crows if c is not None]
+    conv_train = {
+        k: (np.vstack([c[k] for c in crows]) if k in ("X", "Xs") else np.concatenate([c[k] for c in crows]))
+        for k in ("X", "Xs", "a_wins", "conv_a", "conv_b")
+    }
+    conv_model = omod.ConversionModel(args.seed).fit(conv_train)
+    cv = omod.conversion_rows(m, eng, decisive_only=False)
+    conv_a = np.full((len(ticks), len(eng)), np.nan)
+    conv_b = np.full((len(ticks), len(eng)), np.nan)
+
+    prows = win_a[cv["idx"][:, 0], cv["idx"][:, 1]]
+    pr_ = conv_model.predict(cv["X"], cv["Xs"], prows)
+    conv_a[cv["idx"][:, 0], cv["idx"][:, 1]] = pr_["a_expected"]
+    conv_b[cv["idx"][:, 0], cv["idx"][:, 1]] = pr_["b_expected"]
+
     # Win probability for the match (trained on the same training matches); the last few snapshots repeat the final value.
     Xw, Xsw, yw, _, _, _ = wmod.assemble(data, train_ids, stride=2)
     wmodel = wmod.WinModel(args.seed).fit(Xw, Xsw, yw)
@@ -329,6 +369,10 @@ if args.video:
     ]
     win_txt = [ax.text(0, 0, "", color="white", fontsize=12, weight="bold", zorder=7, ha="center", va="bottom",
                        bbox={"facecolor": "#ff3b3b", "alpha": 0.85, "pad": 2, "edgecolor": "none"}) for _ in range(3)]  # fmt: skip
+    warn = ax.scatter([], [], s=520, marker="D", facecolors="none", edgecolors="#ff8c1a", linewidths=3, zorder=4)
+    warn_txt = [
+        ax.text(0, 0, "", color="#ff8c1a", fontsize=10, weight="bold", zorder=6, ha="left", va="top") for _ in range(8)
+    ]
     ring = ax.scatter([], [], s=2600, facecolors="none", edgecolors="#ff3b3b", linewidths=4, zorder=4)
     ax.set_axis_off()
     tl = fig.add_axes((0.54, 0.47, 0.44, 0.19), facecolor="#12171c")
@@ -364,7 +408,7 @@ if args.video:
     fig.text(
         0.54,
         0.05,
-        "white / black = the two teams   |   heat = where new fights will start\ngold 1-3 = who to watch   |   red glow = likely to die in 10 s\nlabel on a fight = which team is ahead",
+        "white / black = the two teams   |   heat = where new fights will start\ngold 1-3 = who to watch   |   red glow = likely to die in 10 s\nfight label = who is ahead, and each team's chance of an objective\norange diamond = structure likely to fall within 60 s",
         color="#888",
         fontsize=10,
     )
@@ -401,9 +445,22 @@ if args.video:
         for k, tx in enumerate(win_txt):
             if k < len(live_e) and not np.isnan(win_a[i, live_e[k]]):
                 pa = win_a[i, live_e[k]]
-                tx.set_text(f"{'white' if pa >= 0.5 else 'black'} ahead {max(pa, 1 - pa) * 100:.0f}%")
+                tx.set_text(
+                    f"{'white' if pa >= 0.5 else 'black'} ahead {max(pa, 1 - pa) * 100:.0f}%"
+                    f"\nobjective: white {conv_a[i, live_e[k]] * 100:.0f}% / black {conv_b[i, live_e[k]] * 100:.0f}%"
+                )
                 wx, wy = to_px(ax_i[i, live_e[k]], ay_i[i, live_e[k]])
                 tx.set_position((wx, wy - 42))
+            else:
+                tx.set_text("")
+        pf = p_fall[i]
+        hot_s = np.flatnonzero(pf >= 0.10)
+        pos_s = np.array([to_px(sts_v[j]["x"], sts_v[j]["y"]) for j in hot_s]).reshape(-1, 2)
+        warn.set_offsets(pos_s if len(hot_s) else np.empty((0, 2)))
+        for k, tx in enumerate(warn_txt):
+            if k < len(hot_s):
+                tx.set_position((pos_s[k, 0] + 10, pos_s[k, 1] - 6))
+                tx.set_text(f"{pf[hot_s[k]] * 100:.0f}%")
             else:
                 tx.set_text("")
         act = active_positions(mid, i)
@@ -415,7 +472,10 @@ if args.video:
         pw_i = p_win[i]
         win_now.set_text(f"{'white' if pw_i >= 0.5 else 'black'} to win: {max(pw_i, 1 - pw_i) * 100:.0f}%")
         clock.set_text(f"{int(t_s[i] // 60):02d}:{int(t_s[i] % 60):02d}")
-        info.set_text(f"match {mid}   |   {int(a_.sum())} v {int(b_.sum())} alive")
+        boss_s = (
+            f"  |  Mid Boss dies <60s: {p_boss[i] * 100:.0f}%" if not np.isnan(p_boss[i]) and p_boss[i] >= 0.05 else ""
+        )
+        info.set_text(f"match {mid}   |   {int(a_.sum())} v {int(b_.sum())} alive{boss_s}")
         fig.canvas.draw()
         enc.stdin.write(np.asarray(fig.canvas.buffer_rgba()).tobytes())
     enc.stdin.close()

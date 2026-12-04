@@ -44,6 +44,7 @@ def load_objectives(d: str) -> dict:
         structs.append(
             {
                 "type": row["objective_type"],
+                "lane": int(row["lane"]),
                 "is_a": row["team_num"] == a_team,
                 "x": float(row["x"]),
                 "y": float(row["y"]),
