@@ -20,6 +20,7 @@ import combat_events as ce
 import fight_features as ff
 import fight_labels as fl
 import nn_prototype as nnp
+import player_extra as pe
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -36,6 +37,7 @@ def load_model(path, dev):
     ck = torch.load(path, weights_only=False, map_location=dev)
     a = ck["args"]
     nnp.K_WIN, nnp.FOURIER = a["window"], a["fourier"]
+    nnp.EXTRA_DROP = set(filter(None, a.get("extra_drop", "").split(",")))
     net = nnp.Net(ck["fp"], ck["gd"], ck["n_hero"], ck["centers"], d=a["d"], layers=a["layers"], heat=True,
                   detach_heat=a.get("heat_detach", False)).to(dev)  # fmt: skip
     net.load_state_dict(ck["state"])
@@ -69,6 +71,8 @@ def make_video(net, ck, args, dev, mm, dim, inside, gi):
     for mid in ck["test_ids"]:
         d = os.path.join(args.matches, str(mid))
         m = ff.load_match(d)
+        if m is not None and ck["args"].get("extra"):
+            m["extra"] = pe.load_extra(d, m)
         if m is not None and 28 * 60 <= (m["tick"][-1] - m["tick"][0]) / fl.TICK_RATE <= 38 * 60:
             break
     eng = ce.snapshot_engagements(m) if ck["args"]["events"] == "snapshots" else fl.load_engagements(d)
@@ -197,6 +201,8 @@ def main():
         m = ff.load_match(d)
         if m is None:
             continue
+        if ck["args"].get("extra"):
+            m["extra"] = pe.load_extra(d, m)
         eng = ce.snapshot_engagements(m) if ck["args"]["events"] == "snapshots" else fl.load_engagements(d)
         big = eng.filter(pl.col("start_tick") > 6000).sort("kills", descending=True)
         if len(big):
