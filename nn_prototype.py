@@ -184,6 +184,10 @@ def main():
     ap.add_argument("--no-rotate", action="store_true")
     ap.add_argument("--window", type=int, default=5, help="snapshots of history (2 s each)")
     ap.add_argument("--fourier", type=int, default=0, help="octaves of sin/cos position features")
+    ap.add_argument("--d", type=int, default=96, help="model width")
+    ap.add_argument("--layers", type=int, default=3)
+    ap.add_argument("--heat-w", type=float, default=0.2, help="loss weight of the heat map head")
+    ap.add_argument("--any-w", type=float, default=1.0, help="loss weight of the any-fight head")
     ap.add_argument("--heat", action="store_true", help="add the continuous heat-map head")
     ap.add_argument("--events", choices=("parser", "snapshots"), default="parser", help="how fights are defined")
     ap.add_argument("--seed", type=int, default=0)
@@ -230,7 +234,9 @@ def main():
     heroes = np.unique(TR["hero"])
     hero_map = np.zeros(1000, dtype=np.int64)
     hero_map[heroes] = np.arange(1, len(heroes) + 1)
-    net = Net(TR["P"].shape[-1], TR["G"].shape[-1], len(heroes) + 1, centers, heat=args.heat).to(dev)
+    net = Net(
+        TR["P"].shape[-1], TR["G"].shape[-1], len(heroes) + 1, centers, d=args.d, layers=args.layers, heat=args.heat
+    ).to(dev)
     print(f"parameters: {sum(p.numel() for p in net.parameters()) / 1e6:.2f}M")
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=0.01)
     total = args.epochs * ((len(TR["full"]) + args.bs - 1) // args.bs)
@@ -360,7 +366,7 @@ def main():
                 pos = fz * anyy
                 lh = (-(t * torch.log_softmax(hl.float(), -1)).sum(1) * pos).sum() / pos.sum().clamp(min=1)
                 la = (bce(al.float(), anyy) * fz).sum() / fz.sum().clamp(min=1)
-                loss = loss + 0.2 * lh + la
+                loss = loss + args.heat_w * lh + args.any_w * la
             opt.zero_grad(set_to_none=True)
             loss.backward()
             nn.utils.clip_grad_norm_(net.parameters(), 1.0)
