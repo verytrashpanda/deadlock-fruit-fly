@@ -199,6 +199,7 @@ def main():
     )
     ap.add_argument("--auto-weights", action="store_true", help="learn the task loss weights (uncertainty weighting)")
     ap.add_argument("--skip-test", action="store_true", help="do not evaluate the held-out matches (for sweeps)")
+    ap.add_argument("--save", default="", help="save the trained model and what is needed to use it")
     ap.add_argument("--out", default="", help="write the configuration and results to this JSON file")
     args = ap.parse_args()
     global K_WIN, FOURIER
@@ -407,6 +408,15 @@ def main():
         if mv["zone log loss"] < best:
             best, best_state, best_mv = mv["zone log loss"], {k: v.clone() for k, v in net.state_dict().items()}, mv
     net.load_state_dict(best_state)
+    if args.save:
+        torch.save(
+            {
+                "state": best_state, "args": vars(args), "centers": centers, "gmean": gmean, "gstd": gstd,
+                "hero_map": hero_map, "n_hero": len(heroes) + 1, "fp": TR["P"].shape[-1], "gd": TR["G"].shape[-1],
+                "test_ids": test_ids, "val_ids": val_ids,
+            },
+            args.save,
+        )  # fmt: skip
     mt = None if args.skip_test else metrics(TE, *evaluate(TE), baselines=prior_heat)
     print("VALIDATION (best epoch):")
     for k, v in best_mv.items():
