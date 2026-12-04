@@ -269,3 +269,33 @@ def derive(m: dict, centers: np.ndarray, eng) -> tuple[np.ndarray, list[str]]:
 
     names = list(f)
     return np.column_stack([f[c] for c in names]).astype(np.float32), names
+
+
+LANE_FLIP = {1: 6, 4: 4, 6: 1, 0: 0}
+
+
+def rotate180(m: dict, eng):
+    """The same match seen from the other side.
+
+    The map is point-symmetric: rotating it 180 degrees about the origin swaps the two bases and lanes 1 and 6
+    (lane 4 maps to itself). So negating every position, swapping the teams and the lane ids gives a valid match.
+    """
+    import polars as pl
+
+    m2 = dict(m)
+    m2["x"], m2["y"] = -m["x"], -m["y"]
+    m2["team"] = ~m["team"]
+    m2["a_wins"] = not m["a_wins"]
+    obj = dict(m["obj"])
+    obj["structs"] = [
+        {**s, "x": -s["x"], "y": -s["y"], "is_a": not s["is_a"], "lane": LANE_FLIP.get(s["lane"], s["lane"])}
+        for s in m["obj"]["structs"]
+    ]
+    m2["obj"] = obj
+    e2 = eng.with_columns(
+        (-pl.col("x")).alias("x"),
+        (-pl.col("y")).alias("y"),
+        pl.col("track_x").list.eval(-pl.element()).alias("track_x"),
+        pl.col("track_y").list.eval(-pl.element()).alias("track_y"),
+    )
+    return m2, e2

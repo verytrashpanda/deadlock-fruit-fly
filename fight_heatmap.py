@@ -40,6 +40,7 @@ ap.add_argument("--horizon", type=float, default=15.0)
 ap.add_argument("--quiet", type=float, default=10.0)
 ap.add_argument("--radius", type=float, default=3000.0)
 ap.add_argument("--holdout", type=int, default=100)
+ap.add_argument("--augment", action="store_true", help="add every training match rotated 180 degrees")
 ap.add_argument("--max-train", type=int, default=0, help="use only this many training matches")
 ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--render", default="", help="output .png: three held-out fights over the minimap")
@@ -63,6 +64,11 @@ if args.max_train:
     train_ids = train_ids[: args.max_train]
 print(f"{len(mids)} matches ({len(train_ids)} train / {len(test_ids)} held out)")
 
+if args.augment:
+    for i in list(train_ids):
+        data[-i] = ff.rotate180(*data[i])
+        train_ids.append(-i)
+    print(f"augmented: {len(train_ids)} training matches (originals plus 180-degree rotations)")
 pts = np.concatenate([data[i][1][["x", "y"]].to_numpy() for i in train_ids])
 centers = KMeans(K, n_init=5, random_state=args.seed).fit(pts).cluster_centers_
 
