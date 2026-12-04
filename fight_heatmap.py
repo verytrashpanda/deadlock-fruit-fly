@@ -15,14 +15,14 @@ import lightgbm as lgb
 import matplotlib
 
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
-import polars as pl  # noqa: E402
-from sklearn.cluster import KMeans  # noqa: E402
-from sklearn.metrics import log_loss, roc_auc_score  # noqa: E402
+import matplotlib.pyplot as plt
+import numpy as np
+import polars as pl
+from sklearn.cluster import KMeans
+from sklearn.metrics import log_loss, roc_auc_score
 
-import fight_features as ff  # noqa: E402
-import fight_labels as fl  # noqa: E402
+import fight_features as ff
+import fight_labels as fl
 
 ap = argparse.ArgumentParser()
 ap.add_argument("matches")
