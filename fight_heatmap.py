@@ -23,6 +23,7 @@ from sklearn.metrics import log_loss, roc_auc_score
 
 import fight_features as ff
 import fight_labels as fl
+import fight_outcome as fout
 import player_model as pmod
 
 matplotlib.use("Agg")
@@ -283,6 +284,13 @@ if args.video:
     h, w = mm.shape[:2]
     vmax = np.percentile(np.tensordot(Pm, G, axes=1).max((1, 2)), 95)
 
+    # Who is winning each fight under way (trained on the same training matches).
+    Xo, Xso, lo_, _, _, _ = fout.assemble(data, train_ids)
+    om = fout.OutcomeModel(args.seed).fit(Xo, Xso, lo_)
+    Xa, Xsa, _, ixa, _ = fout.build_rows(m, eng, decisive_only=False)
+    win_a = np.full((len(ticks), len(eng)), np.nan)
+    win_a[ixa[:, 0], ixa[:, 1]] = om.predict(Xa, Xsa)
+
     # Per-player risk and who-to-watch from the player model (trained on the same training matches).
     pdata = {i: data[i] for i in train_ids + [mid]}
     Xp, lp, _, _, _ = pmod.assemble(pdata, train_ids, 10.0, stride=2)
@@ -311,6 +319,8 @@ if args.video:
         ax.text(0, 0, "", color="#ffd400", fontsize=12, weight="bold", zorder=6, ha="left", va="bottom")
         for _ in range(3)
     ]
+    win_txt = [ax.text(0, 0, "", color="white", fontsize=12, weight="bold", zorder=7, ha="center", va="bottom",
+                       bbox={"facecolor": "#ff3b3b", "alpha": 0.85, "pad": 2, "edgecolor": "none"}) for _ in range(3)]  # fmt: skip
     ring = ax.scatter([], [], s=2600, facecolors="none", edgecolors="#ff3b3b", linewidths=4, zorder=4)
     ax.set_axis_off()
     tl = fig.add_axes((0.54, 0.40, 0.44, 0.27), facecolor="#12171c")
@@ -334,7 +344,7 @@ if args.video:
     fig.text(
         0.54,
         0.05,
-        "white / black = the two teams   |   heat = predicted start of new fights\ngold 1-3 = who to watch   |   red glow = likely to die within 10 s",
+        "white / black = the two teams   |   heat = where new fights will start\ngold 1-3 = who to watch   |   red glow = likely to die in 10 s\nlabel on a fight = which team is ahead",
         color="#888",
         fontsize=10,
     )
@@ -364,6 +374,16 @@ if args.video:
             if len(who):
                 tx.set_position((px_[who[0]] + 9, py_[who[0]] - 9))
                 tx.set_text(str(k + 1))
+            else:
+                tx.set_text("")
+        act_i, ax_i, ay_i = _pos[mid] if mid in _pos else fl.current_positions(eng, ticks)
+        live_e = np.flatnonzero(act_i[i])
+        for k, tx in enumerate(win_txt):
+            if k < len(live_e) and not np.isnan(win_a[i, live_e[k]]):
+                pa = win_a[i, live_e[k]]
+                tx.set_text(f"{'white' if pa >= 0.5 else 'black'} ahead {max(pa, 1 - pa) * 100:.0f}%")
+                wx, wy = to_px(ax_i[i, live_e[k]], ay_i[i, live_e[k]])
+                tx.set_position((wx, wy - 42))
             else:
                 tx.set_text("")
         act = active_positions(mid, i)
