@@ -286,6 +286,8 @@ def rotate180(m: dict, eng):
     m2["x"], m2["y"] = -m["x"], -m["y"]
     m2["team"] = ~m["team"]
     m2["a_wins"] = not m["a_wins"]
+    if "extra" in m:  # facing direction turns with the map
+        m2["extra"] = {**m["extra"], "yaw_sin": -m["extra"]["yaw_sin"], "yaw_cos": -m["extra"]["yaw_cos"]}
     obj = dict(m["obj"])
     obj["structs"] = [
         {**s, "x": -s["x"], "y": -s["y"], "is_a": not s["is_a"], "lane": LANE_FLIP.get(s["lane"], s["lane"])}

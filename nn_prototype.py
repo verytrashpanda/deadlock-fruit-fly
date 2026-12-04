@@ -24,13 +24,17 @@ from torch import nn
 import combat_events as ce
 import fight_features as ff
 import fight_labels as fl
+import player_extra as pe
 
 K_WIN = 5
 GRID = 32  # heat map cells per side
 EXTENT = 10000.0
 M_ONSET = 4  # fights that can start inside one prediction horizon
 SIGMA_T = 1500.0  # blur of the target location
-FOURIER = 0  # number of octaves of sin/cos position features (0 = off)
+FOURIER = 0
+EXTRA_DROP = (
+    set()
+)  # extra feature names to leave out (for ablations)  # number of octaves of sin/cos position features (0 = off)
 HORIZON_Z = 15.0
 HORIZON_D = 10.0
 G_PREFIXES = (
@@ -53,6 +57,8 @@ def player_features(m):
         (souls - souls.mean(1, keepdims=True)) / 5e3, (nw - nw.mean(1, keepdims=True)) / 1e4, m["level"] / 30.0,
         m["kills"] / 10.0, m["deaths"] / 10.0, np.clip((m["dmg"] - lag(m["dmg"])) / 500.0, 0, 10),
     ]  # fmt: skip
+    if "extra" in m:
+        f += [m["extra"][k] for k in pe.NAMES if k not in EXTRA_DROP]
     if FOURIER:
         for c in (m["x"] / 1e4, m["y"] / 1e4):
             for j in range(FOURIER):
@@ -190,6 +196,10 @@ def main():
     ap.add_argument("--layers", type=int, default=3)
     ap.add_argument("--heat-w", type=float, default=0.2, help="loss weight of the heat map head")
     ap.add_argument("--any-w", type=float, default=1.0, help="loss weight of the any-fight head")
+    ap.add_argument(
+        "--extra", action="store_true", help="add respawn, combat, ultimate and other unused player columns"
+    )
+    ap.add_argument("--extra-drop", default="", help="comma-separated extra feature names to leave out")
     ap.add_argument("--heat", action="store_true", help="add the continuous heat-map head")
     ap.add_argument("--events", choices=("parser", "snapshots"), default="parser", help="how fights are defined")
     ap.add_argument("--seed", type=int, default=0, help="initialisation and batch order; the match split never changes")
@@ -202,8 +212,9 @@ def main():
     ap.add_argument("--save", default="", help="save the trained model and what is needed to use it")
     ap.add_argument("--out", default="", help="write the configuration and results to this JSON file")
     args = ap.parse_args()
-    global K_WIN, FOURIER
+    global K_WIN, FOURIER, EXTRA_DROP
     K_WIN, FOURIER = args.window, args.fourier
+    EXTRA_DROP = set(filter(None, args.extra_drop.split(",")))
     torch.manual_seed(args.seed)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -213,6 +224,8 @@ def main():
             continue
         m = ff.load_match(d)
         if m is not None:
+            if args.extra:
+                m["extra"] = pe.load_extra(d, m)
             eng = ce.snapshot_engagements(m) if args.events == "snapshots" else fl.load_engagements(d)
             data[int(os.path.basename(d))] = (m, eng)
         if args.limit_matches and len(data) >= args.limit_matches:
