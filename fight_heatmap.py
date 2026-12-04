@@ -25,6 +25,7 @@ import fight_features as ff
 import fight_labels as fl
 import fight_outcome as fout
 import player_model as pmod
+import win_model as wmod
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -291,6 +292,13 @@ if args.video:
     win_a = np.full((len(ticks), len(eng)), np.nan)
     win_a[ixa[:, 0], ixa[:, 1]] = om.predict(Xa, Xsa)
 
+    # Win probability for the match (trained on the same training matches); the last few snapshots repeat the final value.
+    Xw, Xsw, yw, _, _, _ = wmod.assemble(data, train_ids, stride=2)
+    wmodel = wmod.WinModel(args.seed).fit(Xw, Xsw, yw)
+    Xv, Xsv, _, _ = wmod.build_rows(m, eng)
+    pw = wmodel.predict(Xv, Xsv)
+    p_win = np.r_[pw, np.full(len(ticks) - len(pw), pw[-1])]
+
     # Per-player risk and who-to-watch from the player model (trained on the same training matches).
     pdata = {i: data[i] for i in train_ids + [mid]}
     Xp, lp, _, _, _ = pmod.assemble(pdata, train_ids, 10.0, stride=2)
@@ -323,7 +331,7 @@ if args.video:
                        bbox={"facecolor": "#ff3b3b", "alpha": 0.85, "pad": 2, "edgecolor": "none"}) for _ in range(3)]  # fmt: skip
     ring = ax.scatter([], [], s=2600, facecolors="none", edgecolors="#ff3b3b", linewidths=4, zorder=4)
     ax.set_axis_off()
-    tl = fig.add_axes((0.54, 0.40, 0.44, 0.27), facecolor="#12171c")
+    tl = fig.add_axes((0.54, 0.47, 0.44, 0.19), facecolor="#12171c")
     for e in eng.iter_rows(named=True):
         tl.axvspan(
             e["start_tick"] / fl.TICK_RATE / 60, e["end_tick"] / fl.TICK_RATE / 60, color="#ff3b3b", alpha=0.12, lw=0
@@ -333,14 +341,26 @@ if args.video:
     tl.set_xlim(t_s[0] / 60, t_s[-1] / 60)
     tl.set_ylim(0, 1)
     tl.tick_params(colors="white")
-    tl.set_xlabel("game time (min)", color="white")
     tl.set_title("P(a new fight starts within 15 s)   red = fights under way", color="white", fontsize=11)
     for sp in tl.spines.values():
         sp.set_color("#444")
-    clock = fig.text(0.54, 0.86, "", color="white", fontsize=34, weight="bold")
-    status = fig.text(0.54, 0.77, "", color="#ffb347", fontsize=18)
-    live = fig.text(0.54, 0.71, "", color="#ff3b3b", fontsize=15)
-    info = fig.text(0.54, 0.25, "", color="#cccccc", fontsize=14)
+    wn = fig.add_axes((0.54, 0.20, 0.44, 0.19), facecolor="#12171c")
+    wn.axhline(0.5, color="#555", lw=1)
+    wn.fill_between(t_s / 60, 0.5, p_win, where=p_win >= 0.5, color="#e8e8e8", alpha=0.35, lw=0)
+    wn.fill_between(t_s / 60, 0.5, p_win, where=p_win < 0.5, color="#6b6b6b", alpha=0.55, lw=0)
+    wn.plot(t_s / 60, p_win, color="#e8e8e8", lw=1.6)
+    win_cursor = wn.axvline(0, color="white", lw=1.5)
+    wn.set_xlim(t_s[0] / 60, t_s[-1] / 60)
+    wn.set_ylim(0, 1)
+    wn.tick_params(colors="white")
+    wn.set_title("P(white team wins the game)", color="white", fontsize=11)
+    for sp in wn.spines.values():
+        sp.set_color("#444")
+    win_now = fig.text(0.54, 0.715, "", color="#e8e8e8", fontsize=18)
+    clock = fig.text(0.54, 0.88, "", color="white", fontsize=34, weight="bold")
+    status = fig.text(0.54, 0.81, "", color="#ffb347", fontsize=18)
+    live = fig.text(0.54, 0.76, "", color="#ff3b3b", fontsize=15)
+    info = fig.text(0.54, 0.13, "", color="#cccccc", fontsize=14)
     fig.text(
         0.54,
         0.05,
@@ -391,6 +411,9 @@ if args.video:
         live.set_text(f"{len(act)} fight{'s' if len(act) != 1 else ''} under way" if len(act) else "")
         status.set_text(f"new fight within 15 s: {p_any[i] * 100:.0f}%")
         cursor.set_xdata([t_s[i] / 60] * 2)
+        win_cursor.set_xdata([t_s[i] / 60] * 2)
+        pw_i = p_win[i]
+        win_now.set_text(f"{'white' if pw_i >= 0.5 else 'black'} to win: {max(pw_i, 1 - pw_i) * 100:.0f}%")
         clock.set_text(f"{int(t_s[i] // 60):02d}:{int(t_s[i] % 60):02d}")
         info.set_text(f"match {mid}   |   {int(a_.sum())} v {int(b_.sum())} alive")
         fig.canvas.draw()

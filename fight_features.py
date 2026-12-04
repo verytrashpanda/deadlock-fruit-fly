@@ -25,6 +25,7 @@ COLS = [
     "deaths",
     "hero_damage",
     "level",
+    "gold_net_worth",
 ]
 DEAD_DIST = 30000.0
 
@@ -48,11 +49,12 @@ def load_objectives(d: str) -> dict:
                 "y": float(row["y"]),
                 "ticks": g["tick"].to_numpy(),
                 "hp": g["health"].to_numpy(),
-                "maxhp": float(max(g["max_health"].max(), 1)),
+                "mhp": g["max_health"].to_numpy(),
             }
         )
     ev = pl.read_parquet(os.path.join(d, "mid_boss.parquet")).filter(pl.col("event").is_in(["spawned", "killed"]))
     return {
+        "a_team": int(a_team),
         "structs": structs,
         "boss_hp": pl.concat(boss).sort("tick") if boss else None,
         "boss_events": (ev["tick"].to_numpy(), (ev["event"] == "spawned").to_numpy()),
@@ -75,7 +77,7 @@ def load_match(d: str) -> dict | None:
         .with_columns(
             *[
                 pl.col(c).forward_fill().over("steam_id")
-                for c in ("souls", "max_health", "kills", "deaths", "hero_damage", "level", "hero_id")
+                for c in ("souls", "max_health", "kills", "deaths", "hero_damage", "level", "hero_id", "gold_net_worth")
             ]
         )
         .with_columns(
@@ -85,7 +87,7 @@ def load_match(d: str) -> dict | None:
             pl.col("y").fill_null(0.0),
             pl.col("souls").fill_null(0),
             pl.col("max_health").fill_null(1),
-            *[pl.col(c).fill_null(0) for c in ("kills", "deaths", "hero_damage", "level", "hero_id")],
+            *[pl.col(c).fill_null(0) for c in ("kills", "deaths", "hero_damage", "level", "hero_id", "gold_net_worth")],
         )
         .sort("tick", "steam_id")
     )
@@ -94,8 +96,11 @@ def load_match(d: str) -> dict | None:
     def a(col, dtype=np.float32):
         return p[col].to_numpy().reshape(n, 12).astype(dtype)
 
+    obj = load_objectives(d)
+    win = pl.read_parquet(os.path.join(d, "meta.parquet"))["winning_team_num"][0]
     return {
-        "obj": load_objectives(d),
+        "obj": obj,
+        "a_wins": bool(win == obj["a_team"]),
         "tick": p["tick"].unique(maintain_order=True).to_numpy(),
         "x": a("x"),
         "y": a("y"),
@@ -106,6 +111,7 @@ def load_match(d: str) -> dict | None:
         "deaths": a("deaths"),
         "dmg": a("hero_damage"),
         "level": a("level"),
+        "nw": a("gold_net_worth"),
         "hero": a("hero_id", np.int32),
         "maxhp": a("max_health"),
         "team": a("team", bool),
@@ -224,11 +230,13 @@ def derive(m: dict, centers: np.ndarray, eng) -> tuple[np.ndarray, list[str]]:
     window = 6 * fl.TICK_RATE
     for st in ob["structs"]:
         idx = np.searchsorted(st["ticks"], t, side="right") - 1
-        hp_now = np.where(idx >= 0, st["hp"][np.maximum(idx, 0)], st["maxhp"])
+        # Max health as of this tick, not over the whole match (it changes between patron phases, which gives away the winner).
+        mhp_now = np.maximum(st["mhp"][np.maximum(idx, 0)], 1)
+        hp_now = np.where(idx >= 0, st["hp"][np.maximum(idx, 0)], mhp_now)
         up = hp_now > 0
         zid = int(((st["x"] - centers[:, 0]) ** 2 + (st["y"] - centers[:, 1]) ** 2).argmin())
         if st["type"] == "patron":
-            patron_hp[st["is_a"]] = (hp_now / st["maxhp"]).astype(np.float32)
+            patron_hp[st["is_a"]] = (hp_now / mhp_now).astype(np.float32)
         else:
             alive_zone[st["is_a"]][:, zid] += up
             n_alive[(st["type"], st["is_a"])] += up
