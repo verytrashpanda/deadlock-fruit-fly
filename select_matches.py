@@ -26,6 +26,7 @@ args = ap.parse_args()
 
 c = duckdb.connect()
 c.sql("SET memory_limit='12GB'; SET threads=4; SET temp_directory='/tmp/duckdb_spill';")
+c.sql("SET parquet_metadata_cache=true; SET enable_http_metadata_cache=true; SET read_ahead_depth=0;")
 c.sql("INSTALL ducklake; LOAD ducklake; INSTALL httpfs; LOAD httpfs;")
 c.sql(f"ATTACH '{LAKE}' AS dl (READ_ONLY); USE dl;")
 
@@ -39,6 +40,7 @@ m_parts, p_parts = [], []
 lo = since
 while lo < until:
     hi = min(lo + dt.timedelta(hours=3), until)
+    print(f"scanning {lo.isoformat()} to {hi.isoformat()} ({time.time() - t0:.0f}s)", flush=True)
     w = f"start_time >= '{lo.isoformat()}' and start_time < '{hi.isoformat()}' and hash(match_id) % 200 = 0"
     m_parts.append(
         c.sql(

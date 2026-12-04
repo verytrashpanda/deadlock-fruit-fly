@@ -4,12 +4,13 @@ Output per match: data/matches/<match_id>/{players,objectives,mid_boss,kills,tea
 Resumable: skips matches whose meta.parquet already exists. Failures go to data/failures.tsv.
 """
 import argparse
+import multiprocessing as mp
 import os
 import shutil
 import tempfile
 import time
 import traceback
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 
 import polars as pl
 import requests
@@ -87,20 +88,43 @@ if __name__ == "__main__":
     os.makedirs(args.out, exist_ok=True)
     done = fail = skip = 0
     t0 = time.time()
-    with ProcessPoolExecutor(args.workers) as ex, open("data/failures.tsv", "a") as ff:
-        futs = {ex.submit(process, m, u): m for m, u in rows}
-        for f in as_completed(futs):
-            m = futs[f]
-            try:
-                _, status, dt = f.result()
-            except Exception as e:
-                fail += 1
-                ff.write(f"{m}\t{type(e).__name__}: {e}\n")
-                ff.flush()
-                traceback.print_exc()
-                status = "FAIL"
-                dt = 0
-            else:
-                skip += status == "skip"
-                done += status == "ok"
-            print(f"[{done}+{skip} ok/skip, {fail} fail / {len(rows)}] {m} {status} {dt:.0f}s elapsed={time.time()-t0:.0f}s", flush=True)
+    stopped = False
+    exceeded = False
+    pending_rows = iter(rows)
+    with ProcessPoolExecutor(args.workers, mp_context=mp.get_context("spawn")) as ex, open("data/failures.tsv", "a") as ff:
+        futs = {}
+        while futs or not stopped:
+            while not stopped and len(futs) < args.workers:
+                try:
+                    m, u = next(pending_rows)
+                except StopIteration:
+                    stopped = True
+                    break
+                futs[ex.submit(process, m, u)] = m
+            if not futs:
+                break
+            completed, _ = wait(futs, return_when=FIRST_COMPLETED)
+            for f in completed:
+                m = futs.pop(f)
+                if f.cancelled():
+                    continue
+                try:
+                    _, status, dt = f.result()
+                except Exception as e:
+                    fail += 1
+                    ff.write(f"{m}\t{type(e).__name__}: {e}\n")
+                    ff.flush()
+                    traceback.print_exc()
+                    status = "FAIL"
+                    dt = 0
+                else:
+                    skip += status == "skip"
+                    done += status == "ok"
+                print(f"[{done}+{skip} ok/skip, {fail} fail / {len(rows)}] {m} {status} {dt:.0f}s elapsed={time.time()-t0:.0f}s", flush=True)
+            if not exceeded and done + fail >= 5 and fail / (done + fail) > 0.2:
+                print("Failure rate exceeded 20%; no more matches will be started.", flush=True)
+                stopped = exceeded = True
+                for f in futs:
+                    f.cancel()
+    if (args.limit and fail) or exceeded:
+        raise SystemExit(1)
