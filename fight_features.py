@@ -15,6 +15,36 @@ COLS = ["tick", "steam_id", "x", "y", "health", "max_health", "is_alive", "souls
 DEAD_DIST = 30000.0
 
 
+def load_objectives(d: str) -> dict:
+    """Structures and Mid Boss as health-over-time series. Team a is the side whose patron has y > 0."""
+    o = pl.read_parquet(os.path.join(d, "objectives.parquet")).sort("entity_id", "tick")
+    pat = o.filter(pl.col("objective_type") == "patron").unique(subset=["entity_id"])
+    a_team = pat.filter(pl.col("y") > 0)["team_num"][0]
+    structs, boss = [], []
+    for g in o.partition_by("entity_id"):
+        row = g.row(0, named=True)
+        if row["objective_type"] == "mid_boss":
+            boss.append(g)
+            continue
+        structs.append(
+            {
+                "type": row["objective_type"],
+                "is_a": row["team_num"] == a_team,
+                "x": float(row["x"]),
+                "y": float(row["y"]),
+                "ticks": g["tick"].to_numpy(),
+                "hp": g["health"].to_numpy(),
+                "maxhp": float(max(g["max_health"].max(), 1)),
+            }
+        )
+    ev = pl.read_parquet(os.path.join(d, "mid_boss.parquet")).filter(pl.col("event").is_in(["spawned", "killed"]))
+    return {
+        "structs": structs,
+        "boss_hp": pl.concat(boss).sort("tick") if boss else None,
+        "boss_events": (ev["tick"].to_numpy(), (ev["event"] == "spawned").to_numpy()),
+    }
+
+
 def load_match(d: str) -> dict | None:
     """Return (n, 12) arrays per player slot, or None if the match isn't a clean 6v6."""
     p = pl.read_parquet(os.path.join(d, "players.parquet"), columns=COLS).sort("tick", "steam_id")
@@ -47,6 +77,7 @@ def load_match(d: str) -> dict | None:
         return p[col].to_numpy().reshape(n, 12).astype(dtype)
 
     return {
+        "obj": load_objectives(d),
         "tick": p["tick"].unique(maintain_order=True).to_numpy(),
         "x": a("x"),
         "y": a("y"),
@@ -132,6 +163,76 @@ def derive(m: dict, centers: np.ndarray, eng) -> tuple[np.ndarray, list[str]]:
     f["since_last_onset_s"] = np.where(last >= 0, (t - starts[np.maximum(last, 0)]) / fl.TICK_RATE, 9999.0).astype(
         np.float32
     )
+
+    # --- movement: where each team is heading, and whether they are closing on each other ---
+    dt1, dt3 = 1, 3  # snapshots back (2 s and 6 s)
+
+    def lag(a, k):
+        return np.concatenate([np.repeat(a[:1], k, 0), a[:-k]])
+
+    for k, tag in ((dt1, "2s"), (dt3, "6s")):
+        for name in ("a", "b"):
+            cx, cy = f[f"{name}_cx"], f[f"{name}_cy"]
+            f[f"{name}_vx_{tag}"] = (cx - lag(cx, k)) / (2.0 * k)
+            f[f"{name}_vy_{tag}"] = (cy - lag(cy, k)) / (2.0 * k)
+        f[f"centroid_closing_{tag}"] = (lag(f["centroid_dist"], k) - f["centroid_dist"]) / (2.0 * k)
+        f[f"cross_closing_{tag}"] = (lag(f["min_cross_dist"], k) - f["min_cross_dist"]) / (2.0 * k)
+    x1, y1, al1 = lag(x, dt1), lag(y, dt1), lag(alive, dt1)
+    vx, vy = (x - x1) / 2.0, (y - y1) / 2.0
+    moving = alive & al1 & (np.hypot(vx, vy) > 150.0)
+    speed = np.maximum(np.hypot(vx, vy), 1e-6)
+    dzx = centers[None, None, :, 0] - x[:, :, None]
+    dzy = centers[None, None, :, 1] - y[:, :, None]
+    dz = np.maximum(np.hypot(dzx, dzy), 1e-6)
+    toward = ((vx[:, :, None] * dzx + vy[:, :, None] * dzy) / (speed[:, :, None] * dz) > 0.7) & (dz < 7000)
+    toward &= moving[:, :, None]
+    for z in range(len(centers)):
+        f[f"a_toward_zone{z}"] = (toward[:, :, z] & team).sum(1).astype(np.float32)
+        f[f"b_toward_zone{z}"] = (toward[:, :, z] & ~team).sum(1).astype(np.float32)
+
+    # --- objectives: what is alive, where, and where is being hit right now ---
+    ob = m["obj"]
+    K = len(centers)
+    alive_zone = {True: np.zeros((n, K), np.float32), False: np.zeros((n, K), np.float32)}
+    hit_zone = np.zeros((n, K), np.float32)
+    n_alive = {(ty, a): np.zeros(n, np.float32) for ty in ("walker", "barracks", "shrine") for a in (True, False)}
+    patron_hp = {True: np.ones(n, np.float32), False: np.ones(n, np.float32)}
+    window = 6 * fl.TICK_RATE
+    for st in ob["structs"]:
+        idx = np.searchsorted(st["ticks"], t, side="right") - 1
+        hp_now = np.where(idx >= 0, st["hp"][np.maximum(idx, 0)], st["maxhp"])
+        up = hp_now > 0
+        zid = int(((st["x"] - centers[:, 0]) ** 2 + (st["y"] - centers[:, 1]) ** 2).argmin())
+        if st["type"] == "patron":
+            patron_hp[st["is_a"]] = (hp_now / st["maxhp"]).astype(np.float32)
+        else:
+            alive_zone[st["is_a"]][:, zid] += up
+            n_alive[(st["type"], st["is_a"])] += up
+        dmg = st["ticks"][1:][np.diff(st["hp"]) < 0]
+        hit_zone[:, zid] += (np.searchsorted(dmg, t, side="right") - np.searchsorted(dmg, t - window, side="right")) > 0
+    for (ty, a), v in n_alive.items():
+        f[f"{ty}_alive_{'a' if a else 'b'}"] = v
+    f["patron_hp_a"], f["patron_hp_b"] = patron_hp[True], patron_hp[False]
+    for z in range(K):
+        f[f"struct_a_zone{z}"] = alive_zone[True][:, z]
+        f[f"struct_b_zone{z}"] = alive_zone[False][:, z]
+        f[f"struct_hit_zone{z}"] = hit_zone[:, z]
+
+    ev_t, ev_spawn = ob["boss_events"]
+    j = np.searchsorted(ev_t, t, side="right") - 1
+    f["boss_alive"] = np.where(j >= 0, ev_spawn[np.maximum(j, 0)], True).astype(np.float32)
+    f["boss_since_event_s"] = np.where(j >= 0, (t - ev_t[np.maximum(j, 0)]) / fl.TICK_RATE, 9999.0).astype(np.float32)
+    hit_boss = np.zeros(n, np.float32)
+    if ob["boss_hp"] is not None:
+        bt, bh = ob["boss_hp"]["tick"].to_numpy(), ob["boss_hp"]["health"].to_numpy()
+        dmg = bt[1:][np.diff(bh) < 0]
+        hit_boss = (
+            (np.searchsorted(dmg, t, side="right") - np.searchsorted(dmg, t - window, side="right")) > 0
+        ).astype(np.float32)
+    f["boss_hit"] = hit_boss
+    # Soul Urn and powerups appear on a 5-minute cycle (urn from 10:00), so where fights form depends on the phase.
+    f["cycle_s"] = (f["game_s"] % 300).astype(np.float32)
+    f["to_next_cycle_s"] = (300 - f["cycle_s"]).astype(np.float32)
 
     names = list(f)
     return np.column_stack([f[c] for c in names]).astype(np.float32), names

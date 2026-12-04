@@ -135,6 +135,38 @@ for name, mask in (("no fight in progress", ~active_te), ("fight in progress", a
         top = [np.mean(np.take_along_axis(Yte[sel], r[:, :n], 1).any(1)) for n in (1, 3)]
         print(f"  {name:21s} {tag:5s} top-1 {top[0]:.3f}  top-3 {top[1]:.3f}")
 
+# Which feature groups carry the signal (total split gain over all zone models).
+gain = np.sum([mod.booster_.feature_importance("gain") for mod in models], axis=0)
+groups: dict[str, float] = {}
+for nme, gv in zip(names, gain):
+    g = "zone occupancy" if "_zone" in nme and nme.split("_zone")[0] in ("a", "b") else None
+    for pre, label in (
+        ("a_toward", "heading to zone"),
+        ("b_toward", "heading to zone"),
+        ("active_zone", "fights under way"),
+        ("struct_", "structures"),
+        ("boss", "mid boss"),
+        ("_closing", "closing speed"),
+        ("cycle", "timers"),
+        ("to_next", "timers"),
+        ("since_last", "fights under way"),
+        ("n_active", "fights under way"),
+        ("_vx_", "team velocity"),
+        ("_vy_", "team velocity"),
+        ("_alive_", "structures"),
+        ("patron", "structures"),
+        ("_p", "per-player"),
+    ):
+        if g is None and (nme.startswith(pre) or pre in nme):
+            g = label
+            break
+    groups[g or "team state"] = groups.get(g or "team state", 0.0) + gv
+tot = sum(groups.values())
+print(
+    "feature groups by share of split gain:",
+    ", ".join(f"{k} {v / tot:.0%}" for k, v in sorted(groups.items(), key=lambda kv: -kv[1])),
+)
+
 # --- rendering over the minimap ---------------------------------------------------------------------------------
 # World -> minimap pixels is a linear fit to walker and patron positions (about 10 px residual on the art).
 MM_AX, MM_BX, MM_AY, MM_BY = 0.023408, 249.50, -0.025093, 281.93
