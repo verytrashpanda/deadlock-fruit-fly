@@ -57,8 +57,12 @@ def load_match(d: str) -> dict | None:
     }
 
 
-def derive(m: dict, centers: np.ndarray) -> tuple[np.ndarray, list[str]]:
-    """Feature matrix for one match. `centers` (K, 2) are zone centres used for occupancy counts."""
+def derive(m: dict, centers: np.ndarray, eng) -> tuple[np.ndarray, list[str]]:
+    """Feature matrix for one match.
+
+    `centers` (K, 2) are zone centres used for occupancy counts. `eng` is the match's engagement table; only what has
+    already started by each tick is used (which fights are active, and time since the last one began).
+    """
     x, y, hp, alive, souls, team = (m[k] for k in ("x", "y", "hp", "alive", "souls", "team"))
     n = len(x)
     f: dict[str, np.ndarray] = {"game_s": m["tick"] / fl.TICK_RATE}
@@ -109,6 +113,26 @@ def derive(m: dict, centers: np.ndarray) -> tuple[np.ndarray, list[str]]:
         in_z = (zone == z) & alive
         f[f"a_zone{z}"] = (in_z & team).sum(1).astype(np.float32)
         f[f"b_zone{z}"] = (in_z & ~team).sum(1).astype(np.float32)
+
+    # Fights already under way at each tick (known to anyone watching), never fights that have not started.
+    t = m["tick"]
+    starts, ends = eng["start_tick"].to_numpy(), eng["end_tick"].to_numpy()
+    ez = (
+        (
+            (eng["x"].to_numpy()[:, None] - centers[None, :, 0]) ** 2
+            + (eng["y"].to_numpy()[:, None] - centers[None, :, 1]) ** 2
+        ).argmin(1)
+        if len(eng)
+        else np.zeros(0, dtype=int)
+    )
+    act = (starts[None, :] <= t[:, None]) & (t[:, None] <= ends[None, :])
+    f["n_active"] = act.sum(1).astype(np.float32)
+    for z in range(len(centers)):
+        f[f"active_zone{z}"] = act[:, ez == z].sum(1).astype(np.float32)
+    last = np.searchsorted(starts, t, side="right") - 1
+    f["since_last_onset_s"] = np.where(last >= 0, (t - starts[np.maximum(last, 0)]) / fl.TICK_RATE, 9999.0).astype(
+        np.float32
+    )
 
     names = list(f)
     return np.column_stack([f[c] for c in names]).astype(np.float32), names

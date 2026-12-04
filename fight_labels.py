@@ -1,14 +1,15 @@
-"""Fight-onset labels on the player snapshot grid.
+"""Fight engagements and per-zone onset labels.
 
-Detected teamfights overlap heavily (about 120 per match), so "a fight starts soon" is true for most ticks.
-Instead: merge overlapping fights into engagements, keep only onsets that follow a quiet gap, and label each
-snapshot tick with whether an onset occurs within the horizon and where.
+The teamfight detector reports about 120 overlapping fights per match. Fights that overlap or follow each other
+within `quiet_s` *and* happen close together are merged into one engagement. Fights in different parts of the map
+stay separate, so several engagements can be active at once.
 
-    python fight_labels.py data/matches --out data/fight_labels.parquet
+    python fight_labels.py data/matches        # engagement counts per match
 """
 
 import argparse
 import glob
+import math
 import os
 
 import numpy as np
@@ -17,84 +18,104 @@ import polars as pl
 TICK_RATE = 64
 
 
-def merge_engagements(fights: pl.DataFrame, quiet_s: float) -> pl.DataFrame:
-    """Merge fights whose intervals overlap or sit within quiet_s of each other. Returns one row per engagement."""
-    f = fights.sort("start_tick")
+def merge_engagements(fights: pl.DataFrame, quiet_s: float = 10.0, radius: float = 3000.0) -> pl.DataFrame:
+    """One row per engagement: start/end tick, location of its first fight, kills, damage, participants.
+
+    A fight joins an open engagement if it starts within `quiet_s` of that engagement's end and its centre is within
+    `radius` of the engagement's latest centre; otherwise it starts a new engagement.
+    """
     gap = int(quiet_s * TICK_RATE)
-    rows, cur = [], None
-    for r in f.iter_rows(named=True):
-        if cur is not None and r["start_tick"] <= cur["end_tick"] + gap:
-            cur["end_tick"] = max(cur["end_tick"], r["end_tick"])
-            cur["kills"] += r["kills"]
-            cur["hero_damage"] += r["hero_damage"]
-            cur["num_participants"] = max(cur["num_participants"], r["num_participants"])
+    open_: list[dict] = []
+    done: list[dict] = []
+    for r in fights.sort("start_tick").iter_rows(named=True):
+        still = []
+        for e in open_:
+            (still if e["end_tick"] + gap >= r["start_tick"] else done).append(e)
+        open_ = still
+        best = None
+        for e in open_:
+            d = math.hypot(r["center_x"] - e["cx"], r["center_y"] - e["cy"])
+            if d <= radius and (best is None or d < best[0]):
+                best = (d, e)
+        if best is not None:
+            e = best[1]
+            e["end_tick"] = max(e["end_tick"], r["end_tick"])
+            e["kills"] += r["kills"]
+            e["hero_damage"] += r["hero_damage"]
+            e["num_participants"] = max(e["num_participants"], r["num_participants"])
+            e["cx"], e["cy"] = r["center_x"], r["center_y"]
         else:
-            if cur is not None:
-                rows.append(cur)
-            cur = {k: r[k] for k in ("start_tick", "end_tick", "kills", "hero_damage", "num_participants")}
-            # Location of the engagement is where its first fight happened.
-            cur["x"], cur["y"] = r["center_x"], r["center_y"]
-    if cur is not None:
-        rows.append(cur)
-    return pl.DataFrame(rows, schema_overrides={"start_tick": pl.Int64, "end_tick": pl.Int64})
+            open_.append(
+                {
+                    "start_tick": r["start_tick"],
+                    "end_tick": r["end_tick"],
+                    "kills": r["kills"],
+                    "hero_damage": r["hero_damage"],
+                    "num_participants": r["num_participants"],
+                    "x": r["center_x"],
+                    "y": r["center_y"],
+                    "cx": r["center_x"],
+                    "cy": r["center_y"],
+                }
+            )
+    rows = sorted(done + open_, key=lambda e: e["start_tick"])
+    schema = {
+        "start_tick": pl.Int64,
+        "end_tick": pl.Int64,
+        "kills": pl.Int64,
+        "hero_damage": pl.Int64,
+        "num_participants": pl.Int64,
+        "x": pl.Float64,
+        "y": pl.Float64,
+        "cx": pl.Float64,
+        "cy": pl.Float64,
+    }
+    return pl.DataFrame(rows, schema=schema)
 
 
-def label_match(
-    match_dir: str, horizon_s: float = 15.0, quiet_s: float = 10.0, min_participants: int = 4
-) -> pl.DataFrame:
-    """One row per snapshot tick: does an engagement start in (tick, tick + horizon], and where."""
+def load_engagements(match_dir: str, quiet_s: float = 10.0, radius: float = 3000.0, min_participants: int = 4):
     fights = pl.read_parquet(os.path.join(match_dir, "teamfights.parquet")).filter(
         pl.col("num_participants") >= min_participants
     )
-    ticks = pl.read_parquet(os.path.join(match_dir, "players.parquet"), columns=["tick"])["tick"].unique().sort()
-    t = ticks.to_numpy().astype(np.int64)
-    lo, hi = int(t.min()), int(t.max())
-    eng = merge_engagements(fights, quiet_s).filter(pl.col("start_tick").is_between(lo, hi))
-    starts = eng["start_tick"].to_numpy()
+    return merge_engagements(fights, quiet_s, radius)
+
+
+def onset_labels(ticks: np.ndarray, eng: pl.DataFrame, centers: np.ndarray, horizon_s: float = 15.0):
+    """Per tick and zone: does an engagement start in that zone in (tick, tick + horizon]?
+
+    Returns (labels (n, K) bool, full_horizon (n,) bool). Ticks without a full horizon before the last snapshot are
+    not labelled (full_horizon False) rather than counted as negative.
+    """
     h = int(horizon_s * TICK_RATE)
-
-    idx = np.searchsorted(starts, t, side="right")  # first onset strictly after each tick
-    has = idx < len(starts)
-    nxt = np.where(has, starts[np.minimum(idx, max(len(starts) - 1, 0))] if len(starts) else 0, 0)
-    within = has & (nxt - t <= h)
-    ex = eng["x"].to_numpy() if len(starts) else np.zeros(0)
-    ey = eng["y"].to_numpy() if len(starts) else np.zeros(0)
-    safe = np.minimum(idx, max(len(starts) - 1, 0))
-    # Ticks without a full horizon before the last snapshot are unlabelled, not negative.
-    full = t + h <= hi
-    # A tick inside an active engagement is not an onset candidate for "quiet then fight" prediction.
-    in_fight = np.zeros(len(t), dtype=bool)
-    for s, e in zip(eng["start_tick"].to_list(), eng["end_tick"].to_list()):
-        in_fight |= (t >= s) & (t <= e)
-
-    return pl.DataFrame(
-        {
-            "match_id": int(os.path.basename(match_dir)) if os.path.basename(match_dir).isdigit() else 0,
-            "tick": t,
-            "onset_within": within,
-            "ticks_to_onset": np.where(has, nxt - t, -1),
-            "onset_x": np.where(within, ex[safe] if len(starts) else 0.0, np.nan),
-            "onset_y": np.where(within, ey[safe] if len(starts) else 0.0, np.nan),
-            "in_engagement": in_fight,
-            "full_horizon": full,
-        }
-    )
+    K = len(centers)
+    y = np.zeros((len(ticks), K), dtype=bool)
+    if len(eng):
+        ex, ey = eng["x"].to_numpy(), eng["y"].to_numpy()
+        zone = ((ex[:, None] - centers[None, :, 0]) ** 2 + (ey[:, None] - centers[None, :, 1]) ** 2).argmin(1)
+        for s, z in zip(eng["start_tick"].to_numpy(), zone):
+            y[(ticks >= s - h) & (ticks < s), z] = True
+    return y, ticks + h <= ticks.max()
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("matches")
-    ap.add_argument("--out", default="data/fight_labels.parquet")
-    ap.add_argument("--horizon", type=float, default=15.0)
     ap.add_argument("--quiet", type=float, default=10.0)
+    ap.add_argument("--radius", type=float, default=3000.0)
     a = ap.parse_args()
-    parts = []
+    counts, concurrent = [], []
     for d in sorted(glob.glob(os.path.join(a.matches, "*"))):
-        if os.path.exists(os.path.join(d, "teamfights.parquet")) and os.path.exists(os.path.join(d, "players.parquet")):
-            parts.append(label_match(d, a.horizon, a.quiet))
-    df = pl.concat(parts)
-    df.write_parquet(a.out)
-    el = df.filter(pl.col("full_horizon") & ~pl.col("in_engagement"))
+        if not os.path.exists(os.path.join(d, "teamfights.parquet")):
+            continue
+        e = load_engagements(d, a.quiet, a.radius)
+        counts.append(len(e))
+        s, t = e["start_tick"].to_numpy(), e["end_tick"].to_numpy()
+        grid = np.arange(s.min(), t.max(), 128) if len(e) else np.zeros(0)
+        concurrent.append(((s[None, :] <= grid[:, None]) & (grid[:, None] <= t[None, :])).sum(1) if len(e) else grid)
+    c = np.array(counts)
+    allc = np.concatenate(concurrent)
+    print(f"{len(c)} matches; engagements per match: min {c.min()} median {int(np.median(c))} max {c.max()}")
     print(
-        f"{len(parts)} matches, {len(df)} ticks; quiet ticks with full horizon: {len(el)}, onset rate {el['onset_within'].mean():.3f}"
+        f"active engagements per tick: 0: {np.mean(allc == 0):.2f}  1: {np.mean(allc == 1):.2f}  "
+        f"2: {np.mean(allc == 2):.2f}  3+: {np.mean(allc >= 3):.2f}"
     )
