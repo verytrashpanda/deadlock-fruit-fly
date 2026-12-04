@@ -48,13 +48,118 @@ def predict_match(net, ck, m, eng, dev):
     D = nnp.stack([D])
     n = len(D["full"])
     pz, pa, ph = np.zeros((n, len(ck["centers"]))), np.zeros(n), np.zeros((n, nnp.GRID * nnp.GRID), np.float32)
+    pd = np.zeros((n, 12), np.float32)
     with torch.no_grad(), torch.autocast(dev, dtype=torch.bfloat16, enabled=dev == "cuda"):
         for g, P, hero, G in nnp.batches(D, np.arange(n), 512, dev, ck["gmean"], ck["gstd"], ck["hero_map"]):
-            z, _, al, hl = net(P, hero, G)
+            z, dd, al, hl = net(P, hero, G)
+            pd[g] = torch.sigmoid(dd.float()).cpu().numpy()
             pz[g] = torch.sigmoid(z.float()).cpu().numpy()
             pa[g] = torch.sigmoid(al.float()).cpu().numpy()
             ph[g] = torch.softmax(hl.float(), -1).cpu().numpy()
-    return pz, pa, ph
+    return pz, pa, ph, pd
+
+
+def make_video(net, ck, args, dev, mm, dim, inside, gi):
+    import subprocess
+
+    import lake_objectives as lake_obj
+    import minimap_state as mstate_mod
+    import objective_model as omod
+
+    for mid in ck["test_ids"]:
+        d = os.path.join(args.matches, str(mid))
+        m = ff.load_match(d)
+        if m is not None and 28 * 60 <= (m["tick"][-1] - m["tick"][0]) / fl.TICK_RATE <= 38 * 60:
+            break
+    eng = ce.snapshot_engagements(m) if ck["args"]["events"] == "snapshots" else fl.load_engagements(d)
+    _, pa, ph, pd = predict_match(net, ck, m, eng, dev)
+    ticks = m["tick"]
+    t_s = ticks / fl.TICK_RATE
+    act, ax_, ay_ = fl.current_positions(eng, ticks)
+    starts = eng["start_tick"].to_numpy()
+    sx, sy = eng["x"].to_numpy(), eng["y"].to_numpy()
+    vmax = np.percentile(ph.max(1) * pa, 97)
+
+    # Minimap that follows the structures; lane Guardians come from the lake (the replay parser lacks them).
+    sts, frac = omod.struct_state(m)
+    spos = np.array([to_px(s["x"], s["y"]) for s in sts])
+    g_px = {(True, 1): (87, 235), (True, 4): (250, 240), (True, 6): (441, 238),
+            (False, 1): (60, 325), (False, 4): (250, 322), (False, 6): (415, 328)}  # fmt: skip
+    g_keys = list(g_px)
+    st0 = lake_obj.start_time_of(mid)
+    t1 = lake_obj.tier1_times(mid, st0) if st0 is not None else {}
+    g_when = np.array([t1[k] if t1.get(k) is not None else np.inf for k in g_keys], float)
+    gp = np.array([g_px[k] for k in g_keys], float)
+    mstate = mstate_mod.MinimapState(mm, np.vstack([spos, gp]))
+
+    fig = plt.figure(figsize=(12.8, 7.2), dpi=100, facecolor="#0b0e11")
+    ax = fig.add_axes((0.02, 0.03, 0.46, 0.94))
+    bg = ax.imshow(dim)
+    heat_im = ax.imshow(np.zeros(mm.shape[:2]), cmap="inferno", vmin=0, vmax=vmax, alpha=np.zeros(mm.shape[:2]))
+    glow = ax.scatter([], [], s=900, c="#ff3b3b", alpha=0.35, linewidths=0, zorder=2)
+    sc_a = ax.scatter([], [], s=95, c="white", edgecolors="black", linewidths=2, zorder=3)
+    sc_b = ax.scatter([], [], s=95, c="black", edgecolors="white", linewidths=2, zorder=3)
+    ring = ax.scatter([], [], s=2600, facecolors="none", edgecolors="#ff3b3b", linewidths=4, zorder=4)
+    star = ax.scatter([], [], marker="*", s=560, c="#40ff7a", edgecolors="black", linewidths=1.5, zorder=5)
+    ax.set_axis_off()
+    tl = fig.add_axes((0.54, 0.42, 0.44, 0.25), facecolor="#12171c")
+    for a, b in zip(starts, eng["end_tick"].to_numpy()):
+        tl.axvspan(a / fl.TICK_RATE / 60, b / fl.TICK_RATE / 60, color="#ff3b3b", alpha=0.12, lw=0)
+    tl.plot(t_s / 60, pa, color="#ffb347", lw=1.6)
+    cursor = tl.axvline(0, color="white", lw=1.5)
+    tl.set_xlim(t_s[0] / 60, t_s[-1] / 60)
+    tl.set_ylim(0, 1)
+    tl.tick_params(colors="white")
+    tl.set_title("P(a fight starts within 15 s)   red = fights under way", color="white", fontsize=11)
+    for sp in tl.spines.values():
+        sp.set_color("#444")
+    clock = fig.text(0.54, 0.86, "", color="white", fontsize=34, weight="bold")
+    status = fig.text(0.54, 0.79, "", color="#ffb347", fontsize=18)
+    live = fig.text(0.54, 0.73, "", color="#ff3b3b", fontsize=15)
+    info = fig.text(0.54, 0.35, "", color="#cccccc", fontsize=13)
+    fig.text(0.54, 0.05, "heat = where the next fight is predicted to start (brighter = more likely)\n"
+             "red ring = fight under way  |  green star = a fight just started\nred glow = likely to die within 10 s\n"
+             "white / black = the two teams  |  structure icons disappear when destroyed",
+             color="#888", fontsize=9)  # fmt: skip
+
+    os.makedirs(os.path.dirname(args.video) or ".", exist_ok=True)
+    enc = subprocess.Popen(
+        ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "1280x720", "-r", "12",
+         "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", args.video],
+        stdin=subprocess.PIPE,
+    )  # fmt: skip
+    for i in range(len(ticks)):
+        h = map_coordinates(ph[i].reshape(nnp.GRID, nnp.GRID) * pa[i], gi, order=1, cval=0.0).astype(np.float32)
+        heat_im.set_data(h)
+        heat_im.set_alpha(np.clip(h / vmax, 0, 1) ** 0.7 * 0.9 * inside)
+        dead = frac[i] <= 0
+        g_dead = t_s[i] >= g_when
+        comp = mstate.render(np.concatenate([~dead, ~g_dead]))
+        comp[..., :3] = (comp[..., :3] * 0.55).astype(np.uint8)
+        bg.set_data(comp)
+        for sc, mask in ((sc_a, m["team"][i]), (sc_b, ~m["team"][i])):
+            a = m["alive"][i] & mask
+            sc.set_offsets(np.column_stack(to_px(m["x"][i][a], m["y"][i][a])) if a.any() else np.empty((0, 2)))
+        risky = m["alive"][i] & (pd[i] > 0.25)
+        glow.set_offsets(
+            np.column_stack(to_px(m["x"][i][risky], m["y"][i][risky])) if risky.any() else np.empty((0, 2))
+        )
+        live_e = np.flatnonzero(act[i])
+        ring.set_offsets(np.column_stack(to_px(ax_[i][live_e], ay_[i][live_e])) if len(live_e) else np.empty((0, 2)))
+        new = np.flatnonzero((starts <= ticks[i]) & (starts > ticks[i] - 4 * fl.TICK_RATE))
+        star.set_offsets(np.column_stack(to_px(sx[new], sy[new])) if len(new) else np.empty((0, 2)))
+        live.set_text(f"{len(live_e)} fight{'s' if len(live_e) != 1 else ''} under way" if len(live_e) else "")
+        status.set_text(f"new fight within 15 s: {pa[i] * 100:.0f}%")
+        cursor.set_xdata([t_s[i] / 60] * 2)
+        clock.set_text(f"{int(t_s[i] // 60):02d}:{int(t_s[i] % 60):02d}")
+        info.set_text(
+            f"match {mid}  |  {int((m['alive'][i] & m['team'][i]).sum())} v {int((m['alive'][i] & ~m['team'][i]).sum())} alive"
+        )
+        fig.canvas.draw()
+        enc.stdin.write(np.asarray(fig.canvas.buffer_rgba()).tobytes())
+    enc.stdin.close()
+    enc.wait()
+    print(f"wrote {args.video}: match {mid}, {len(ticks)} frames")
 
 
 def main():
@@ -64,6 +169,7 @@ def main():
     ap.add_argument("--minimap", default="assets/Map_colored.png")
     ap.add_argument("--out", default="renders")
     ap.add_argument("--n", type=int, default=3)
+    ap.add_argument("--video", default="", help="also write a whole-match video of one held-out match")
     args = ap.parse_args()
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     net, ck = load_model(args.model, dev)
@@ -100,7 +206,7 @@ def main():
 
     frames = []
     for mid, m, eng, fight in picks:
-        pz, pa, ph = predict_match(net, ck, m, eng, dev)
+        pz, pa, ph, _ = predict_match(net, ck, m, eng, dev)
         act, ax_, ay_ = fl.current_positions(eng, m["tick"])
         for lead in (15, 8, 2):
             ti = int(np.abs(m["tick"] - (fight["start_tick"] - lead * fl.TICK_RATE)).argmin())
@@ -166,6 +272,8 @@ def main():
     fig.tight_layout()
     fig.savefig(os.path.join(args.out, "nn_vs_zones.png"), dpi=75, facecolor=fig.get_facecolor())
     print("wrote", os.path.join(args.out, "nn_heat.png"), "and", os.path.join(args.out, "nn_vs_zones.png"))
+    if args.video:
+        make_video(net, ck, args, dev, mm, dim, inside, gi)
 
 
 if __name__ == "__main__":
