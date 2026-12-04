@@ -244,7 +244,14 @@ def main():
     hero_map = np.zeros(1000, dtype=np.int64)
     hero_map[heroes] = np.arange(1, len(heroes) + 1)
     net = Net(
-        TR["P"].shape[-1], TR["G"].shape[-1], len(heroes) + 1, centers, d=args.d, layers=args.layers, heat=args.heat
+        TR["P"].shape[-1],
+        TR["G"].shape[-1],
+        len(heroes) + 1,
+        centers,
+        d=args.d,
+        layers=args.layers,
+        heat=args.heat,
+        detach_heat=args.heat_detach,
     ).to(dev)
     print(f"parameters: {sum(p.numel() for p in net.parameters()) / 1e6:.2f}M")
     log_var = nn.Parameter(torch.zeros(4, device=dev))  # one per task: zone, die, heat, any
