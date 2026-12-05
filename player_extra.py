@@ -44,9 +44,11 @@ def clock_offset(t_s, deaths_t, deaths_clock, window=150.0):
 
 def load_extra(d: str, m: dict) -> dict:
     """(n, 12) float32 arrays aligned with the match's snapshot grid and player slots."""
-    p = pl.read_parquet(os.path.join(d, "players.parquet"), columns=COLS).with_columns(
-        pl.col("upgrade_ids").list.len().alias("n_items")
-    )
+    return extra_from_frame(pl.read_parquet(os.path.join(d, "players.parquet"), columns=COLS))
+
+
+def extra_from_frame(p: pl.DataFrame) -> dict:
+    p = p.select(COLS).with_columns(pl.col("upgrade_ids").list.len().alias("n_items"))
     ids = p["steam_id"].unique().sort()
     grid = p.select("tick").unique().join(ids.to_frame(), how="cross")
     cols = [c for c in COLS if c not in ("tick", "steam_id", "upgrade_ids")] + ["n_items"]

@@ -31,8 +31,14 @@ DEAD_DIST = 30000.0
 
 
 def load_objectives(d: str) -> dict:
+    return objectives_from_frames(
+        pl.read_parquet(os.path.join(d, "objectives.parquet")), pl.read_parquet(os.path.join(d, "mid_boss.parquet"))
+    )
+
+
+def objectives_from_frames(o: pl.DataFrame, mid_boss: pl.DataFrame) -> dict:
     """Structures and Mid Boss as health-over-time series. Team a is the side whose patron has y > 0."""
-    o = pl.read_parquet(os.path.join(d, "objectives.parquet")).sort("entity_id", "tick")
+    o = o.sort("entity_id", "tick")
     pat = o.filter(pl.col("objective_type") == "patron").unique(subset=["entity_id"])
     a_team = pat.filter(pl.col("y") > 0)["team_num"][0]
     structs, boss = [], []
@@ -53,7 +59,7 @@ def load_objectives(d: str) -> dict:
                 "mhp": g["max_health"].to_numpy(),
             }
         )
-    ev = pl.read_parquet(os.path.join(d, "mid_boss.parquet")).filter(pl.col("event").is_in(["spawned", "killed"]))
+    ev = mid_boss.filter(pl.col("event").is_in(["spawned", "killed"]))
     return {
         "a_team": int(a_team),
         "structs": structs,
@@ -64,7 +70,14 @@ def load_objectives(d: str) -> dict:
 
 def load_match(d: str) -> dict | None:
     """Return (n, 12) arrays per player slot, or None if the match isn't a clean 6v6."""
-    p = pl.read_parquet(os.path.join(d, "players.parquet"), columns=COLS).sort("tick", "steam_id")
+    p = pl.read_parquet(os.path.join(d, "players.parquet"), columns=COLS)
+    obj = load_objectives(d)
+    win = pl.read_parquet(os.path.join(d, "meta.parquet"))["winning_team_num"][0]
+    return match_from_frames(p, obj, bool(win == obj["a_team"]))
+
+
+def match_from_frames(p: pl.DataFrame, obj: dict, a_wins: bool) -> dict | None:
+    p = p.select(COLS).sort("tick", "steam_id")
     ids = p["steam_id"].unique()
     if len(ids) != 12:
         return None
@@ -97,11 +110,9 @@ def load_match(d: str) -> dict | None:
     def a(col, dtype=np.float32):
         return p[col].to_numpy().reshape(n, 12).astype(dtype)
 
-    obj = load_objectives(d)
-    win = pl.read_parquet(os.path.join(d, "meta.parquet"))["winning_team_num"][0]
     return {
         "obj": obj,
-        "a_wins": bool(win == obj["a_team"]),
+        "a_wins": a_wins,
         "tick": p["tick"].unique(maintain_order=True).to_numpy(),
         "x": a("x"),
         "y": a("y"),
@@ -191,9 +202,8 @@ def derive(m: dict, centers: np.ndarray, eng) -> tuple[np.ndarray, list[str]]:
     for z in range(len(centers)):
         f[f"active_zone{z}"] = (act & (zone == z)).sum(1).astype(np.float32)
     last = np.searchsorted(starts, t, side="right") - 1
-    f["since_last_onset_s"] = np.where(last >= 0, (t - starts[np.maximum(last, 0)]) / fl.TICK_RATE, 9999.0).astype(
-        np.float32
-    )
+    since = (t - starts[np.maximum(last, 0)]) / fl.TICK_RATE if len(starts) else 0.0
+    f["since_last_onset_s"] = np.where(last >= 0, since, 9999.0).astype(np.float32)
 
     # --- movement: where each team is heading, and whether they are closing on each other ---
     dt1, dt3 = 1, 3  # snapshots back (2 s and 6 s)
@@ -253,8 +263,13 @@ def derive(m: dict, centers: np.ndarray, eng) -> tuple[np.ndarray, list[str]]:
 
     ev_t, ev_spawn = ob["boss_events"]
     j = np.searchsorted(ev_t, t, side="right") - 1
-    f["boss_alive"] = np.where(j >= 0, ev_spawn[np.maximum(j, 0)], True).astype(np.float32)
-    f["boss_since_event_s"] = np.where(j >= 0, (t - ev_t[np.maximum(j, 0)]) / fl.TICK_RATE, 9999.0).astype(np.float32)
+    if len(ev_t):
+        f["boss_alive"] = np.where(j >= 0, ev_spawn[np.maximum(j, 0)], True).astype(np.float32)
+        since = (t - ev_t[np.maximum(j, 0)]) / fl.TICK_RATE
+        f["boss_since_event_s"] = np.where(j >= 0, since, 9999.0).astype(np.float32)
+    else:
+        f["boss_alive"] = np.ones(n, np.float32)
+        f["boss_since_event_s"] = np.full(n, 9999.0, np.float32)
     hit_boss = np.zeros(n, np.float32)
     if ob["boss_hp"] is not None:
         bt, bh = ob["boss_hp"]["tick"].to_numpy(), ob["boss_hp"]["health"].to_numpy()
