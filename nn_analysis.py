@@ -49,6 +49,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--matches", default="data/matches")
+    ap.add_argument(
+        "--all-matches", action="store_true", help="use every parsed match in --matches, not the held-out ones"
+    )
     args = ap.parse_args()
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     net, ck = nr.load_model(args.model, dev)
@@ -56,7 +59,15 @@ def main():
 
     rows = {"lead": [], "onset": [], "model": [], "density": [], "pair": [], "active": [], "pa": []}
     pa_all, next_all, prox_all = [], [], []
-    for mid in ck["test_ids"]:
+    if args.all_matches:
+        ids = [
+            int(x)
+            for x in sorted(os.listdir(args.matches))
+            if x.isdigit() and os.path.exists(os.path.join(args.matches, x, "meta.parquet"))
+        ]
+    else:
+        ids = ck["test_ids"]
+    for mid in ids:
         d = os.path.join(args.matches, str(mid))
         m = ff.load_match(d)
         if m is None:
